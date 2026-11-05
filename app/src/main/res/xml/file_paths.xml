@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="pictures" path="Pictures/" />
+    <!-- M11 联机拍摄：相机下载落地目录（files/tether/） -->
+    <files-path name="tether" path="tether/" />
+</paths>

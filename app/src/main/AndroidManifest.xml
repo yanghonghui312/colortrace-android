@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- P2.18 批量导出前台服务：切后台照常跑 + 通知栏进度 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- 联机拍摄前台服务用 connectedDevice（与外接相机的长连接），不是 dataSync：
+         Android 15 起 dataSync 对 targetSdk 35+ 有 6 小时/24 小时总时长上限，
+         全天拍摄会被系统掐断；connectedDevice 没有该上限。
+         该类型在 Android 14+ 要求声明本权限；它在 28 及以下不存在，声明无副作用。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- M13 WiFi 联机（PTP-IP over TCP）：相机热点/同一路由直连 15740。
+         不申请定位权限——不扫 WiFi 列表，用户在系统设置里连相机热点。
+         ⚠️ CHANGE_WIFI_STATE 是「联机服务声明 connectedDevice 类型」的运行时前置条件
+         之一（Android 14+ 要求三选一）。本应用**不主动开关 Wi-Fi**，不扫热点。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+
+    <!-- 联机下载的原图再存一份到相册（2026-10-21 用户点单）。
+         Android 10 起走 MediaStore，不需要权限；只有 8/9 写公共目录要这条，
+         所以用 maxSdkVersion 卡在 28——新系统上连申请都不会出现。 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <!-- M11 联机拍摄：USB host（OTG 连相机）。required=false：无 OTG 能力的
+         设备仍可安装使用其余功能（应用内入口做了指引态兜底）。 -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
+    <application
+        android:name=".ColortraceApp"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <!-- P2.20 补：**固定竖屏**（用户拍板）——界面是按竖屏密度设计的（画布 + 底部
+             面板 + 照片条），横屏只会把三块挤在一起；锁竖屏后也顺手免掉"旋转导致
+             界面重排"这类无收益的状态风险。targetSdk 34 ⇒ 不受 API 36 大屏忽略
+             方向限制的影响（且手机 sw<600dp 本就不在例外内）。
+             configChanges 保留：即使将来放开旋转，也不重建 Activity。
+             2026-10-21 补 fontScale：系统字号一改，Activity 重建 ⇒ showEdit /
+             会话参数这些 remember 状态全丢、用户被踢回欢迎屏（"改个字号丢工作"）。
+             Compose 的 LocalConfiguration 会自己跟上新字号，不需要重建。 -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden|fontScale"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- M11 联机：相机插入时的系统"打开方式"选择器——选中 colortrace
+                 即预授权 USB 访问（Lightroom 同款交互），绕开 ROM 弹窗差异 -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
+        </activity>
+
+        <service
+            android:name=".BatchExportService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- M11 联机拍摄：MtpDevice 下载监听（同进程，共享引擎单例）。
+             注意类名必须写全路径——相对名 ".tether.TetherService" 会按 manifest
+             namespace（com.colortrace.poc）展开成不存在的类（2026-10-10 实测事故）。
+             dataSync 保留声明不影响调用：startForeground 传的是 connectedDevice
+             （见 DeviceCompat.foregroundTypeFor），声明只是让两种类型都合法。 -->
+        <service
+            android:name="com.colortrace.tether.TetherService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice|dataSync" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.colortrace.poc.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+
+</manifest>

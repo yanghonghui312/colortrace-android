@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- M11 联机：USB 设备过滤（class 6 = Still Image / PTP）。
+     命中后系统在相机插入时把 colortrace 列进"打开方式"选择器——
+     用户选中即预授权（Lightroom 移动端同款交互），免再弹授权对话框。 -->
+<resources>
+    <usb-device class="6" />
+</resources>
