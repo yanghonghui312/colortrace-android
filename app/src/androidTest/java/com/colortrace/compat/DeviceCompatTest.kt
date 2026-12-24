@@ -101,11 +101,11 @@ class DeviceCompatTest {
 
     @Test
     fun usbStepsKeepBaseStepsAndAddOtgOnlyWhenNeeded() {
-        val base = listOf(
-            "① 相机菜单把 USB 模式设为 PTP",
-            "② OTG 线连接手机——弹出「打开方式」时选 colortrace（若被系统「文件」占用，先拔掉重插）",
-            "③ 授权后拍一张，新照片自动传进手机",
-        )
+        val base = DeviceCompat.usbSteps(Oem.SAMSUNG)
+        assertEquals(3, base.size)
+        assertTrue(base[0].contains("PTP/MTP"))
+        assertTrue(base[1].contains("OTG"))
+        assertTrue(base[2].contains("相机无法拍摄"))
         // 三星/其他品牌不加第四条（它们没有需要用户去开的 OTG 开关）
         assertEquals(base, DeviceCompat.usbSteps(Oem.SAMSUNG))
         assertEquals(base, DeviceCompat.usbSteps(Oem.OTHER))

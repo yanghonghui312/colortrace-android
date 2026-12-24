@@ -74,55 +74,56 @@ class PtpIpBridge(
     init {
         try {
             conn.connect()
+            // ★ 握手名 → 机型 → 方言。必须在任何数据类操作之前落定：方言决定
+            // DataPhase 与 ObjectInfo 文件名偏移，用错就是"全部 OK-空"或"文件名空"。
+            profile = CameraProfiles.resolve(conn.cameraName, null)
+            conn.dialect = profile.dialect
+            DebugLog.i("ptpip| 机型识别（握手名）${conn.cameraName} → ${profile.id} " +
+                    "(${profile.confidence.label})")
+            // 操作顺序对齐 IkunBridge（Z30 实证）：**OpenSession 必须是握手后第一个
+            // 操作**——会话前的操作（GetDeviceInfo）相机回 OK-空，且疑似污染会话
+            // 状态（2026-10-13 真机"存储=[] 刷屏"的疑因之一）。
+            try {
+                conn.openSession()
+            } catch (e: PtpException) {
+                // 诊断一次"跳过会话直接枚举"是否可用（有的通道隐式带会话）
+                val probe = runCatching { conn.getStorageIds() }
+                DebugLog.e("ptpip| OpenSession 被拒 ${e.message}；无会话枚举探针 " +
+                        "GetStorageIDs → " + (probe.getOrNull()?.toList()?.toString()
+                        ?: "失败 ${probe.exceptionOrNull()?.message}"))
+                runCatching { conn.close() }
+                throw e
+            }
+            // GetDeviceInfo 移到会话后（仅取显示名；连接级异常照常上抛）
+            val di = try { conn.getDeviceInfo() } catch (e: PtpException) {
+                DebugLog.i("ptpip| GetDeviceInfo 被拒 ${e.message}（不影响连接）")
+                null
+            }
+            // DeviceInfo 的 Model 比握手名规范（"Z 8" vs "Z_8_<serial>"），再校一次；
+            // 型号变了才换方言（同品牌内方言一致，换的是文案与能力声明）
+            val refined = CameraProfiles.resolve(conn.cameraName, di?.model, di?.manufacturer)
+            if (refined.id != profile.id) {
+                DebugLog.i("ptpip| 机型校正 ${profile.id} → ${refined.id}（DeviceInfo）")
+                profile = refined
+                conn.dialect = refined.dialect
+            }
+            // 显示名：机型表全名（"尼康 Z30"）优先——DeviceInfo 的厂商+型号串
+            //（"NIKON CORPORATION Z 30"）对用户太长；未知机型才退回原始串/握手名。
+            val diName = di?.let {
+                listOfNotNull(it.manufacturer.takeIf { m -> m.isNotBlank() },
+                              it.model.takeIf { m -> m.isNotBlank() })
+                    .joinToString(" ").ifBlank { null }
+            }
+            displayName = profile.takeUnless { it.isFallback }?.fullName
+                ?: diName
+                ?: conn.cameraName
+            DebugLog.i("ptpip| 桥就绪 $displayName 机型=${profile.id} " +
+                    "通道=${profile.channels.joinToString { it.label }} (${host}:$port)")
         } catch (e: Exception) {
+            // OpenSession / DeviceInfo 失败同样必须释放双通道。
             runCatching { conn.close() }
             throw e
         }
-        // ★ 握手名 → 机型 → 方言。必须在任何数据类操作之前落定：方言决定
-        // DataPhase 与 ObjectInfo 文件名偏移，用错就是"全部 OK-空"或"文件名空"。
-        profile = CameraProfiles.resolve(conn.cameraName, null)
-        conn.dialect = profile.dialect
-        DebugLog.i("ptpip| 机型识别（握手名）${conn.cameraName} → ${profile.id} " +
-                "(${profile.confidence.label})")
-        // 操作顺序对齐 IkunBridge（Z30 实证）：**OpenSession 必须是握手后第一个
-        // 操作**——会话前的操作（GetDeviceInfo）相机回 OK-空，且疑似污染会话
-        // 状态（2026-10-13 真机"存储=[] 刷屏"的疑因之一）。
-        try {
-            conn.openSession()
-        } catch (e: PtpException) {
-            // 诊断一次"跳过会话直接枚举"是否可用（有的通道隐式带会话）
-            val probe = runCatching { conn.getStorageIds() }
-            DebugLog.e("ptpip| OpenSession 被拒 ${e.message}；无会话枚举探针 " +
-                    "GetStorageIDs → " + (probe.getOrNull()?.toList()?.toString()
-                    ?: "失败 ${probe.exceptionOrNull()?.message}"))
-            runCatching { conn.close() }
-            throw e
-        }
-        // GetDeviceInfo 移到会话后（仅取显示名；连接级异常照常上抛）
-        val di = try { conn.getDeviceInfo() } catch (e: PtpException) {
-            DebugLog.i("ptpip| GetDeviceInfo 被拒 ${e.message}（不影响连接）")
-            null
-        }
-        // DeviceInfo 的 Model 比握手名规范（"Z 8" vs "Z_8_<serial>"），再校一次；
-        // 型号变了才换方言（同品牌内方言一致，换的是文案与能力声明）
-        val refined = CameraProfiles.resolve(conn.cameraName, di?.model, di?.manufacturer)
-        if (refined.id != profile.id) {
-            DebugLog.i("ptpip| 机型校正 ${profile.id} → ${refined.id}（DeviceInfo）")
-            profile = refined
-            conn.dialect = refined.dialect
-        }
-        // 显示名：机型表全名（"尼康 Z30"）优先——DeviceInfo 的厂商+型号串
-        //（"NIKON CORPORATION Z 30"）对用户太长；未知机型才退回原始串/握手名。
-        val diName = di?.let {
-            listOfNotNull(it.manufacturer.takeIf { m -> m.isNotBlank() },
-                          it.model.takeIf { m -> m.isNotBlank() })
-                .joinToString(" ").ifBlank { null }
-        }
-        displayName = profile.takeUnless { it.isFallback }?.fullName
-            ?: diName
-            ?: conn.cameraName
-        DebugLog.i("ptpip| 桥就绪 $displayName 机型=${profile.id} " +
-                "通道=${profile.channels.joinToString { it.label }} (${host}:$port)")
     }
 
     override fun listPhotoHandles(): IntArray {
@@ -312,7 +313,7 @@ class PtpIpBridge(
         fun loadGuid(ctx: Context): ByteArray {
             val sp = ctx.getSharedPreferences("tether", Context.MODE_PRIVATE)
             val existing = sp.getString(KEY_GUID, null)
-            if (existing != null && existing.length == 32) {
+            if (existing != null && existing.matches(Regex("[0-9a-fA-F]{32}"))) {
                 return hexToBytes(existing)
             }
             val fresh = UUID.randomUUID().toString().replace("-", "")

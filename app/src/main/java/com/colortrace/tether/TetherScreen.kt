@@ -44,6 +44,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -179,7 +186,7 @@ fun TetherScreen(
                          style = MaterialTheme.typography.bodyLarge,
                          textAlign = TextAlign.Center)
                     Spacer(Modifier.height(8.dp))
-                    Text("请在相机上开启${profile.menuPathInline}，并让手机连入相机热点",
+                    Text(st.hint ?: "请在相机上开启${profile.menuPathInline}，并让手机连入相机热点",
                          style = MaterialTheme.typography.bodyMedium,
                          color = MaterialTheme.colorScheme.onSurfaceVariant,
                          textAlign = TextAlign.Center)
@@ -238,6 +245,7 @@ fun TetherScreen(
                         wifiSteps = wifiSteps,
                         usbAction = "重试（USB）",
                         wifiAction = "重试（Wi-Fi）",
+                        retryPhoneHost = st.phoneHost,
                     )
                 }
             }
@@ -286,8 +294,8 @@ private fun GuideCard(steps: List<String>) {
 }
 
 /**
- * 联机入口的两个页签（2026-10-20 用户点单"做成翻页"）：
- * 「USB 线缆」与「Wi-Fi 相机热点」各自一页，页内是完整指引 + 表单 + 按钮。
+ * 联机入口的三个页签。
+ * 手机热点单独检测原厂上传通道，不能复用相机热点的整卡枚举。
  * Idle 与 Failed 复用同一组件，只是按钮文案换成"重试"。
  */
 @Composable
@@ -303,13 +311,16 @@ private fun ConnectTabs(
     wifiSteps: List<String>,
     usbAction: String = "连接相机（USB 线缆）",
     wifiAction: String = "连接相机（Wi-Fi）",
+    retryPhoneHost: String? = null,
 ) {
-    var tab by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    var tab by rememberSaveable { androidx.compose.runtime.mutableIntStateOf(if (retryPhoneHost == null) 0 else 2) }
+    val hotspotPrefs = LocalContext.current.getSharedPreferences("tether", android.content.Context.MODE_PRIVATE)
+    var phoneHost by rememberSaveable { mutableStateOf(retryPhoneHost ?: hotspotPrefs.getString("last_hotspot_ip", "").orEmpty()) }
     // 品牌只在装机时确定，记住即可（跨 ROM 的 OTG / WLAN 指引按它分派）
     val oem = remember { DeviceCompat.localOem() }
     // 2026-10-21 收敛：M3 TabRow（48dp 高 + 全宽指示条）→ 统一胶囊页签
     PillTabs(
-        items = listOf("USB 线缆", "Wi-Fi 相机热点"),
+        items = listOf("USB 线缆", "相机热点", "手机热点"),
         selectedIndex = tab,
         onSelect = { tab = it },
         fillEqually = true,
@@ -344,6 +355,8 @@ private fun ConnectTabs(
                        modifier = Modifier.fillMaxWidth().height(52.dp)) {
                     Text(usbAction, style = MaterialTheme.typography.titleMedium)
                 }
+            } else if (t == 2) {
+                if (tab == 2) PhoneHotspotForm(phoneHost) { phoneHost = it }
             } else {
                 GuideCard(wifiSteps)
                 Spacer(Modifier.height(12.dp))
@@ -363,6 +376,124 @@ private fun ConnectTabs(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PhoneHotspotForm(host: String, onHost: (String) -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var job by remember { mutableStateOf<Job?>(null) }
+    var result by remember { mutableStateOf("") }
+    var stage by remember { mutableStateOf("") }
+    var pending by remember { mutableStateOf<CompletableDeferred<String>?>(null) }
+    var pin by remember { mutableStateOf("") }
+    var choices by remember { mutableStateOf(emptyList<String>()) }
+    fun start(action: HotspotAction?) {
+        if (job != null) return
+        choices = emptyList()
+        result = ""
+        stage = "检查本机网络"
+        job = scope.launch {
+            val enter: suspend () -> String = {
+                withContext(Dispatchers.Main) {
+                    val answer = CompletableDeferred<String>()
+                    pending = answer
+                    try { answer.await() } finally { pending = null; pin = "" }
+                }
+            }
+            try {
+                val stale = action == HotspotAction.CONNECT && withContext(Dispatchers.IO) {
+                    PtpIpBridge.localInterfacesForHost(host).isEmpty()
+                }
+                if (action == null || stale) {
+                    stage = "正在查找热点内的 Z30"
+                    val found = NikonDiscovery.find(host.takeIf(::isCameraAddress)
+                        ?: context.getSharedPreferences("tether", android.content.Context.MODE_PRIVATE)
+                            .getString("last_hotspot_ip", "").orEmpty())
+                    result = when (found.size) {
+                        0 -> "未发现 Z30。请唤醒相机，确认已加入热点，或手动填写当前 IP"
+                        1 -> {
+                            onHost(found.single())
+                            "已填入相机地址 ${found.single()}，请核对后连接"
+                        }
+                        else -> {
+                            choices = found
+                            "发现多台 Z30，请选择相机地址"
+                        }
+                    }
+                    return@launch
+                }
+                if (action == HotspotAction.CONNECT) {
+                    TetherService.startPhoneHotspot(context, host)
+                } else {
+                    result = checkHotspot(context, host, action, enter,
+                        paired = { TetherService.startPhoneHotspot(context, host, afterPair = true) }
+                    ) { stage = it }
+                }
+            } finally { job = null }
+        }
+    }
+    val valid = isCameraAddress(host)
+    GuideCard(listOf(
+        "在系统设置中开启手机个人热点",
+        "Z30 在「连接到计算机」启用已配对配置，加入手机热点",
+        "首次使用才需创建配置，获得 IP 后按 OK，停在配对等待页",
+    ))
+    Spacer(Modifier.height(12.dp))
+    OutlinedTextField(
+        value = host,
+        onValueChange = { onHost(it.trim()); result = ""; choices = emptyList() },
+        trailingIcon = {
+            androidx.compose.material3.TextButton(enabled = job == null, onClick = { start(null) }) {
+                Text("查找相机")
+            }
+        },
+        singleLine = true, enabled = job == null,
+        label = { Text("相机 IPv4 地址") },
+        isError = host.isNotEmpty() && !valid,
+        supportingText = { Text(if (host.isNotEmpty() && !valid) "请输入完整的局域网 IPv4 地址"
+            else "重开热点后地址可能改变，可点「查找相机」") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Spacer(Modifier.height(8.dp))
+    choices.forEach { ip ->
+        OutlinedButton(onClick = { onHost(ip); choices = emptyList(); result = "" }) { Text(ip) }
+    }
+    Text("连接后可后台接收 JPEG。拍完即传请在相机「连接到计算机 → 选项 → 自动上传」选「开启」。",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Spacer(Modifier.height(12.dp))
+    if (job == null) {
+        Button(enabled = valid, modifier = Modifier.fillMaxWidth().height(52.dp),
+            onClick = { start(HotspotAction.CONNECT) }) { Text("连接已配对相机") }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = valid, modifier = Modifier.weight(1f).height(52.dp),
+                onClick = { start(HotspotAction.DISCOVER) }) { Text("检测连接") }
+            OutlinedButton(enabled = valid, modifier = Modifier.weight(1f).height(52.dp),
+                onClick = { start(HotspotAction.PAIR) }) { Text("尝试配对") }
+        }
+    } else {
+        pending?.let { answer ->
+            OutlinedTextField(value = pin,
+                onValueChange = { pin = it.filter { ch -> ch in '0'..'9' }.take(8) },
+                label = { Text("输入相机屏幕上的验证码") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Button(enabled = pin.length >= 4, onClick = { answer.complete(pin) },
+                modifier = Modifier.fillMaxWidth()) { Text("核对并确认配对") }
+        }
+        Text(stage, style = MaterialTheme.typography.bodyMedium)
+        OutlinedButton(onClick = {
+            result = "已取消"
+            job?.cancel()
+        }, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("取消") }
+    }
+    if (result.isNotBlank()) {
+        Spacer(Modifier.height(12.dp))
+        Text(result, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -437,9 +568,16 @@ private fun ConnectedBody(
             }
         }
         Spacer(Modifier.height(12.dp))
-        Text("卡内 $cardCount 张 · 本次已接收 $downloaded 张",
+        Text(if (cardCount < 0) "后台收图中 · 本次已接收 $downloaded 张"
+             else "卡内 $cardCount 张 · 本次已接收 $downloaded 张",
              style = MaterialTheme.typography.bodyMedium,
              color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (cardCount < 0 && DeviceCompat.localOem() == com.colortrace.compat.Oem.VIVO) {
+            Spacer(Modifier.height(12.dp))
+            Text("若回到桌面后收图中断，请在系统「电池 → 后台耗电管理」中允许本应用后台运行。联机期间耗电可能增加。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
 
         Spacer(Modifier.height(24.dp))
         // 开关行（2026-10-21 收敛到 SettingRow）：标题 + 说明 + 开关同一套间距

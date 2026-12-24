@@ -130,18 +130,19 @@ object SessionSnapshotStore {
             o.optJSONArray("photoUris")?.let { a ->
                 for (i in 0 until a.length()) uris.add(a.getString(i))
             }
+            val method = o.optString("method", "encoder")
             Snapshot(
                 sampleUri = if (o.isNull("sampleUri")) null else o.optString("sampleUri"),
                 presetId = if (o.isNull("presetId")) null else o.optString("presetId"),
                 presetName = if (o.isNull("presetName")) null else o.optString("presetName"),
                 presetJson = if (o.isNull("presetJson")) null else o.optString("presetJson"),
-                method = o.optString("method", "encoder"),
+                method = method,
                 identity = o.optBoolean("identity", false),
                 photoUris = uris,
                 activeIndex = o.optInt("activeIndex", -1),
-                strength = o.optDouble("strength", 0.5).toFloat(),
+                strength = o.optDouble("strength", EditorDefaults.strength(method).toDouble()).toFloat(),
                 protect = o.optString("protect", ProtectMode.OFF.name),
-                protectStrength = o.optDouble("protectStrength", 1.0).toFloat(),
+                protectStrength = o.optDouble("protectStrength", EditorDefaults.PROTECT_STRENGTH.toDouble()).toFloat(),
                 developEnabled = o.optBoolean("developEnabled", false),
                 devValues = dev,
                 filmValues = film,

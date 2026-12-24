@@ -122,11 +122,11 @@ object PtpIp {
     class Frame(val type: Int, val payload: ByteArray)
 
     /** 读一帧；流正常结束返回 null（对端关闭）。length 域不合理按流损坏抛 IOException。 */
-    fun readFrame(input: InputStream): Frame? {
+    fun readFrame(input: InputStream, maxBytes: Int = 64 * 1024 * 1024): Frame? {
         val len = runCatching { readU32(input) }.getOrElse { e ->
             if (e is EOFException) return null else throw e
         }
-        if (len < 8 || len > 64 * 1024 * 1024) {
+        if (len < 8 || len > maxBytes) {
             throw IOException("PTP/IP 帧长度不合理：$len")
         }
         val type = readU32(input)
@@ -254,7 +254,7 @@ object PtpIp {
     }
 
     // ---- InitFail 原因码（DC-005）：payload = u32 ----
-    /** 响应端明确拒绝发起端——真机实证 = **首次配对未走完**（Z30「连接到PC」）。 */
+    /** 响应端明确拒绝当前发起端；仅凭此码不能唯一确定配对或通道限制原因。 */
     const val INIT_FAIL_REJECTED = 0x00000001
     /** 响应端忙——多半已有别的客户端占着会话。 */
     const val INIT_FAIL_BUSY = 0x00000002
@@ -264,16 +264,13 @@ object PtpIp {
      * InitFail 的**用户可见**指引（UI 直接显示，必须给能行动的动作，不能报
      * 技术码了事）。
      *
-     * ★ 实证依据：2026-10-15 Z30「连接到PC」连手机热点，reason=1。根因是
-     * **首次配对未完成**——厂商软件（Evoto/像素蛋糕）的官方流程里都有"相机
-     * 显示验证码 → 确认 → 相机上点 OK 完成配对"这一步，我们之前按"免配对
-     * 可跳过"（pixls Z50 + gphoto2 案例）判断，在 Z30 的这条通道上不成立。
+     * 旧提示要求所有机型选择「照相机控制」，但 Z30 没有此选项。PC 模式的
+     * 配对/任务通道尚未验收，不在正式入口教用户反复重建 profile。
      */
     fun initFailHint(reason: Int): String = when (reason) {
         INIT_FAIL_REJECTED ->
-            "相机拒绝了连接（未配对或连接类型不对）。请在相机上确认：" +
-            "①「连接到计算机 → 连接类型」选的是「照相机控制」；" +
-            "② 首次连接需在相机上完成配对——显示验证码时在相机上确认并点 OK"
+            "相机拒绝了当前主机。计算机网络配置可能尚未与本机配对，或已配对到其他主机。" +
+            "请结束相机当前连接，改用「连接到智能设备 → Wi-Fi 连接」的相机热点后重试"
         INIT_FAIL_BUSY ->
             "相机正忙（可能已有其他设备连着）。请先在相机上关闭现有连接再重试"
         else ->
@@ -281,8 +278,8 @@ object PtpIp {
             // 调用，写成 `"前缀" + "后缀".format(x)` 只会格式化后半段，
             // `%08x` 会原样漏给用户（插桩 `initFailHintPointsAtPairing…`
             // 抓到的真实 bug）。
-            ("相机拒绝连接（InitFail 0x%08x）。请确认相机「连接到计算机」的 " +
-             "Wi-Fi 连接已启用，且已按首次配对流程在相机上完成配对").format(reason)
+            ("相机拒绝连接（InitFail 0x%08x）。请结束相机当前连接，重新开启" +
+             "「连接到智能设备 → Wi-Fi 连接」的相机热点后重试").format(reason)
     }
 
     /** A32 数组解码（u32 count + u32 each）——GetObjectStorageIDs/Handles 数据段。 */
@@ -398,18 +395,20 @@ object PtpIp {
         o = desc.second
         if (b.size < o + 2) return null
         o += 2                          // FunctionalMode
+        var advancedTransfer = false
         repeat(5) {                     // Operations/Events/DeviceProps/Capture/ImageFormats
             if (b.size < o + 4) return null
             val cnt = readU32(b, o)
             o += 4
             if (cnt < 0 || cnt > MAX_A16_COUNT) return null
             if (b.size < o + cnt * 2) return null
+            if (it == 0) advancedTransfer = (0 until cnt).any { i -> readU16(b, o + i * 2) == 0x9010 }
             o += cnt * 2
         }
         val mfr = readDatasetString(b, o) ?: return null
         val model = readDatasetString(b, mfr.second) ?: return null
         return PtpDeviceInfo(vendorExtDesc = desc.first,
-                             manufacturer = mfr.first, model = model.first)
+                             manufacturer = mfr.first, model = model.first, advancedTransfer = advancedTransfer)
     }
 
     /**
@@ -450,7 +449,8 @@ object PtpIp {
 data class PtpObjectInfo(val name: String, val format: Int, val size: Long)
 
 /** DeviceInfo 里本链路关心的字段。 */
-data class PtpDeviceInfo(val vendorExtDesc: String, val manufacturer: String, val model: String)
+data class PtpDeviceInfo(val vendorExtDesc: String, val manufacturer: String, val model: String,
+                         val advancedTransfer: Boolean = false)
 
 /** PTP 响应码非 OK / 协议异常。 */
 class PtpException(val code: Int, message: String) : IOException(
@@ -520,23 +520,14 @@ class PtpIpConn(
         // 合成属性 getPort()（未连接恒 0，Kotlin 从 getter 合成属性、内层接收者
         // 遮蔽外层 this）——首跑插桩 ECONNREFUSED port 0 的真根因（2026-10-13）。
         val addr = InetSocketAddress(host, port)
-        val cs = socketOf(network).apply {
-            tcpNoDelay = true
-            soTimeout = CONNECT_TIMEOUT_MS * 4   // 命令通道： stall 上限 30s（大文件 WiFi 足够）
-            connect(addr, CONNECT_TIMEOUT_MS)
-        }
-        val es = socketOf(network).apply {
-            tcpNoDelay = true
-            // 事件通道超时隙：probe 间隔与轮询取小——插桩里 probeIntervalMs 缩短
-            // 时超时隙同步缩短（探针节奏可测），真机 = 1s 隙 / 8s 探针
-            soTimeout = minOf(EVENT_POLL_MS.toLong(), probeIntervalMs).toInt()
-            connect(addr, CONNECT_TIMEOUT_MS)
-        }
+        val cs = socketOf(network)
+        var es: Socket? = null
         try {
+            cs.tcpNoDelay = true
+            cs.soTimeout = CONNECT_TIMEOUT_MS * 4
+            cs.connect(addr, CONNECT_TIMEOUT_MS)
             val cin = DataInputStream(cs.getInputStream().buffered())
             val cout = cs.getOutputStream()
-            val ein = es.getInputStream().buffered()
-            val eout = es.getOutputStream()
 
             PtpIp.writeFrame(cout, PtpIp.PKT_INIT_CMD_REQ,
                 guid + PtpIp.nullTermUtf16("colortrace") + PtpIp.u32(PROTOCOL_VERSION))
@@ -565,17 +556,26 @@ class PtpIpConn(
             val connNum = PtpIp.readU32(ack.payload, 0)
             DebugLog.i("ptpip| 握手 OK conn=$connNum name=$cameraName (${host}:$port)")
 
+            // 命令握手成功后再建立第二条 TCP。握手失败或事件 TCP 建立失败时
+            // 也要释放命令 socket；原来的 connect 在 try 外会泄漏它。
+            val event = socketOf(network).also { es = it }
+            event.tcpNoDelay = true
+            event.soTimeout = CONNECT_TIMEOUT_MS * 4
+            event.connect(addr, CONNECT_TIMEOUT_MS)
+            val ein = event.getInputStream().buffered()
+            val eout = event.getOutputStream()
             PtpIp.writeFrame(eout, PtpIp.PKT_INIT_EVENT_REQ, PtpIp.u32(connNum))
             val eack = PtpIp.readFrame(ein) ?: throw IOException("事件通道握手无应答")
             if (eack.type != PtpIp.PKT_INIT_EVENT_ACK) {
                 throw IOException("事件通道握手失败：type=${eack.type}")
             }
+            event.soTimeout = minOf(EVENT_POLL_MS.toLong(), probeIntervalMs).toInt()
 
             cmdSocket = cs; cmdIn = cin; cmdOut = cout
             eventSocket = es; eventIn = ein; eventOut = eout
         } catch (e: Exception) {
             runCatching { cs.close() }
-            runCatching { es.close() }
+            runCatching { es?.close() }
             throw e
         }
     }

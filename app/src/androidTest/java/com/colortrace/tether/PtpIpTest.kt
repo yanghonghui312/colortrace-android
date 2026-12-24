@@ -442,12 +442,11 @@ class PtpIpTest {
 
     @Test
     fun initFailHintPointsAtPairingNotAtWifiSwitch() {
-        // ★ 真机实证（2026-10-15 Z30）：InitFail reason=1 的根因是**未配对**，
-        // 此时 TCP 已连上、相机 Wi-Fi 明明开着——文案必须指向"配对/连接类型"，
-        // 不能再说"请确认 Wi-Fi 服务已开启"（旧文案在此场景纯误导）。
+        // 拒绝原因不能唯一归因为未配对，也不能要求 Z30 找不存在的菜单。
         val rejected = PtpIp.initFailHint(PtpIp.INIT_FAIL_REJECTED)
-        assertTrue(rejected.contains("照相机控制"))
+        assertFalse(rejected.contains("照相机控制"))
         assertTrue(rejected.contains("配对"))
+        assertTrue(rejected.contains("其他主机"))
         assertFalse("未配对场景不该让用户去开 Wi-Fi", rejected.contains("Wi-Fi 服务已开启"))
 
         assertTrue(PtpIp.initFailHint(PtpIp.INIT_FAIL_BUSY).contains("其他设备"))

@@ -9,10 +9,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.IntentCompat
@@ -26,8 +28,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,13 +55,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class TetherService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var bridge: MtpBridge? = null
     private var session: TetherSession? = null
     private val stopping = AtomicBoolean(false)
 
     /** 通道模式（M13a）：WiFi 直连模式下忽略 USB 广播（反之亦然）。 */
     private var wifiMode = false
+    private var connectionJob: Job? = null
+    @Volatile private var epoch = 0L
+    private var usbDeviceName: String? = null
+
+    private fun isCurrent(token: Long): Boolean = token == epoch && !stopping.get()
 
     /** 事件线程踢轮询的信号。 */
     private val tick = Channel<Unit>(Channel.CONFLATED)
@@ -80,20 +89,32 @@ class TetherService : Service() {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED ->
                     IntentCompat.getParcelableExtra(
                         intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                        ?.let { tryConnect(it) }
+                        ?.takeIf { usbDeviceName == null && UsbCameraSupport.supportsMtp(it) }
+                        ?.let { scanUsb() }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    DebugLog.i("tether| 相机已拔出")
-                    shutdown(stopService = true)
-                }
-                ACTION_USB_PERMISSION -> {
-                    permWatch?.cancel()   // 有回包就撤掉超时守卫
                     val device = IntentCompat.getParcelableExtra(
                         intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    if (UsbCameraSupport.matchesDevice(usbDeviceName, device?.deviceName)) {
+                        DebugLog.i("tether| 当前相机已拔出")
+                        shutdown(stopService = true)
+                    }
+                }
+                ACTION_USB_PERMISSION -> {
+                    val device = IntentCompat.getParcelableExtra(
+                        intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    val token = intent.getLongExtra(EXTRA_EPOCH, -1L)
+                    val usb = getSystemService(UsbManager::class.java)
+                    // 旧弹窗、已拔出的设备、切换通道后的回包均不能开启新会话。
+                    if (!isCurrent(token) ||
+                        TetherBus.state.value !is TetherBus.State.NeedPermission ||
+                        !UsbCameraSupport.matchesDevice(usbDeviceName, device?.deviceName) ||
+                        device == null || usb.deviceList[device.deviceName] == null) return
+                    permWatch?.cancel()
                     val granted = intent.getBooleanExtra(
                         UsbManager.EXTRA_PERMISSION_GRANTED, false)
                     DebugLog.i("tether| USB 授权结果 granted=$granted device=${device?.deviceName}")
-                    if (granted) {
-                        if (device != null) connect(device)
+                    if (granted && usb.hasPermission(device)) {
+                        connect(device, token)
                     } else {
                         TetherBus.state.value = TetherBus.State.Failed("未获相机访问授权")
                     }
@@ -129,6 +150,11 @@ class TetherService : Service() {
         ServiceCompat.startForeground(
             this, NOTIF_ID, buildNotification("准备中…"),
             DeviceCompat.foregroundTypeFor(Build.VERSION.SDK_INT))
+        if (intent?.action == ACTION_PHONE_HOTSPOT) {
+            connectPhoneHotspot(intent.getStringExtra(EXTRA_HOST).orEmpty(),
+                intent.getBooleanExtra(EXTRA_AFTER_PAIR, false))
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_CONNECT_WIFI) {
             // M13a WiFi 通道：直连相机 15740（相机热点或同一路由），无 USB 参与
             val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
@@ -141,18 +167,122 @@ class TetherService : Service() {
             connectWifi(host, port)
             return START_NOT_STICKY
         }
-        wifiMode = false
-        scope.launch {
-            val usb = getSystemService(UsbManager::class.java)
-            val device = withContext(Dispatchers.IO) { AndroidMtpBridge.findCamera(usb) }
-            DebugLog.i("tether| 扫描完成：${usb.deviceList.size} 台 USB 设备，命中相机=${device?.deviceName ?: "无"}")
-            if (device == null) {
-                TetherBus.state.value = TetherBus.State.NoDevice
-            } else {
-                tryConnect(device)
+        scanUsb()
+        return START_NOT_STICKY
+    }
+
+    /** PC upload uses a camera-owned queue, but shares the foreground lifetime and editor bus. */
+    private fun connectPhoneHotspot(host: String, afterPair: Boolean) {
+        resetSession()
+        wifiMode = true
+        val token = epoch
+        val label = "Nikon Z30 · 手机热点"
+        val published = mutableSetOf<String>()
+        fun notifyStatus(text: String) {
+            if (!isCurrent(token)) return
+            try {
+                getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+            } catch (_: SecurityException) {
+                DebugLog.i("tether| 无通知权限，继续接收")
             }
         }
-        return START_NOT_STICKY
+        fun listening() {
+            TetherBus.state.value = TetherBus.State.Connected(label, -1, published.size)
+            notifyStatus("手机热点 · 已接收 ${published.size} 张，等待拍摄")
+        }
+        TetherBus.state.value = TetherBus.State.Connecting(label, "正在查找 Z30 上传服务")
+        connectionJob = scope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching { TetherStore.reclaim(this@TetherService, minAgeMs = DAY_MS) }
+                }
+                checkHotspot(this@TetherService, host, HotspotAction.CONNECT,
+                    enterCode = { error("重连不申请验证码") }, afterPair = afterPair,
+                    connected = { active ->
+                        if (active) scope.launch ready@{
+                            if (!isCurrent(token)) return@ready
+                            getSharedPreferences("tether", MODE_PRIVATE).edit()
+                                .putString("last_hotspot_ip", host).apply()
+                            TetherBus.profile.value = CameraProfiles.Z30
+                            listening()
+                        }
+                    },
+                    recovering = {
+                        scope.launch {
+                            if (isCurrent(token)) {
+                                TetherBus.state.value = TetherBus.State.Connecting(label, "连接中断，正在恢复", recovering = true)
+                                notifyStatus("手机热点 · 正在恢复连接")
+                            }
+                        }
+                    },
+                    downloading = { name ->
+                        scope.launch {
+                            if (isCurrent(token)) {
+                                TetherBus.state.value = TetherBus.State.Downloading(label, name, -1, published.size)
+                                notifyStatus("手机热点 · 正在接收第 ${published.size + 1} 张")
+                            }
+                        }
+                    },
+                    publish = { ctx, source ->
+                        currentCoroutineContext().ensureActive()
+                        var original: File? = null
+                        val saved = publishHotspotJpeg(ctx, source) { name ->
+                            original = keepHotspotOriginal(TetherStore.dir(ctx), source, name)
+                        }
+                        withContext(Dispatchers.Main.immediate) {
+                            if (!isCurrent(token)) throw CancellationException()
+                            if (saved) {
+                                val file = checkNotNull(original)
+                                if (published.add(file.name)) {
+                                    TetherBus.downloads.emit(TetherBus.Downloaded(file, 0))
+                                    DebugLog.i("tether| 手机热点入列 count=${published.size}")
+                                }
+                                listening()
+                            } else TetherBus.gallerySaveFailure.value = SystemClock.elapsedRealtimeNanos()
+                            saved
+                        }
+                    }) { hint ->
+                    scope.launch {
+                        val state = TetherBus.state.value
+                        if (isCurrent(token) && state is TetherBus.State.Connecting)
+                            TetherBus.state.value = state.copy(hint = hint)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DebugLog.e("tether| 手机热点接收失败", e)
+                "手机热点接收中断，请检查相机连接和手机存储后重试"
+            }
+            if (isCurrent(token)) {
+                shutdown(stopService = true)
+                TetherBus.state.value = TetherBus.State.Failed(result, phoneHost = host)
+            }
+        }
+    }
+
+    private fun scanUsb() {
+        resetSession()
+        wifiMode = false
+        val token = epoch
+        connectionJob = scope.launch {
+            try {
+                if (!packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)) {
+                    throw IOException("这台设备的系统没有声明 USB Host，请使用 Wi-Fi 联机")
+                }
+                val usb = getSystemService(UsbManager::class.java)
+                val device = withContext(Dispatchers.IO) { AndroidMtpBridge.findCamera(usb) }
+                if (!isCurrent(token)) return@launch
+                DebugLog.i("tether| 扫描完成：${usb.deviceList.size} 台 USB 设备，命中相机=${device?.deviceName ?: "无"}")
+                if (device == null) TetherBus.state.value = TetherBus.State.NoDevice
+                else tryConnect(device, token)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isCurrent(token)) TetherBus.state.value = TetherBus.State.Failed(
+                    e.message ?: "无法识别 USB 相机")
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -164,34 +294,41 @@ class TetherService : Service() {
     /** 复位旧会话（连接失败重试/换通道时）：关旧桥、清 stopping，允许重新连接。
      *  （原"已有活动会话则忽略"会让 Failed 后的重试卡死——桥还挂着但循环已死。） */
     private fun resetSession() {
+        epoch++
+        connectionJob?.cancel()
+        connectionJob = null
         permWatch?.cancel()
         runCatching { bridge?.close() }
         bridge = null
         session = null
+        usbDeviceName = null
         stopping.set(false)
         TetherBus.profile.value = CameraProfiles.UNKNOWN
         TetherBus.state.value = TetherBus.State.Idle
     }
 
     /** 发起连接：有权限直连，没权限走系统授权弹窗（结果回到 usbReceiver）。 */
-    private fun tryConnect(device: UsbDevice) {
+    private fun tryConnect(device: UsbDevice, token: Long) {
+        if (!isCurrent(token) || !UsbCameraSupport.supportsMtp(device)) return
+        usbDeviceName = device.deviceName
         val usb = getSystemService(UsbManager::class.java)
         if (usb.hasPermission(device)) {
             DebugLog.i("tether| 已有权限，直连 ${device.deviceName}")
-            connect(device)
+            connect(device, token)
         } else {
             DebugLog.i("tether| 请求 USB 授权（系统弹窗）device=${device.deviceName}")
             TetherBus.state.value = TetherBus.State.NeedPermission(
                 device.productName ?: "USB 相机")
             val pi = PendingIntent.getBroadcast(
-                this, 0,
-                Intent(ACTION_USB_PERMISSION).setPackage(packageName),
-                PendingIntent.FLAG_MUTABLE)
+                this, token.toInt(),
+                Intent(ACTION_USB_PERMISSION).setPackage(packageName).putExtra(EXTRA_EPOCH, token),
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_CANCEL_CURRENT)
             usb.requestPermission(device, pi)
             permWatch?.cancel()
             permWatch = scope.launch {
                 delay(PERM_TIMEOUT_MS)
-                if (TetherBus.state.value is TetherBus.State.NeedPermission) {
+                if (isCurrent(token) && TetherBus.state.value is TetherBus.State.NeedPermission) {
+                    epoch++ // 超时后的迟到回包不能把失败页面改回已连接。
                     DebugLog.e("tether| USB 授权 ${PERM_TIMEOUT_MS}ms 无回包" +
                             "（ROM 未弹窗 / 用户错过 / OTG 未开）")
                     TetherBus.state.value = TetherBus.State.Failed(
@@ -203,20 +340,27 @@ class TetherService : Service() {
         }
     }
 
-    private fun connect(device: UsbDevice) {
-        resetSession()
-        scope.launch {
+    private fun connect(device: UsbDevice, token: Long) {
+        if (!isCurrent(token)) return
+        connectionJob = scope.launch {
+            var opened: MtpBridge? = null
             try {
-                val b = withContext(Dispatchers.IO) {
-                    AndroidMtpBridge(device, getSystemService(UsbManager::class.java))
+                TetherBus.state.value = TetherBus.State.Connecting(
+                    device.productName ?: "USB 相机", "请保持相机开机，并关闭其他相机传输应用")
+                withContext(Dispatchers.IO) {
+                    // 即使构造期间取消，finally 也持有新桥并释放它。
+                    opened = AndroidMtpBridge(device, getSystemService(UsbManager::class.java))
                 }
-                startSession(b)
+                if (isCurrent(token)) startSession(opened!!, token)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 DebugLog.e("tether| 连接失败", e)
-                TetherBus.state.value = TetherBus.State.Failed(
+                if (isCurrent(token)) TetherBus.state.value = TetherBus.State.Failed(
                     e.message ?: "连接失败")
+            } finally {
+                runCatching { opened?.close() }
+                if (bridge === opened) bridge = null
             }
         }
     }
@@ -226,20 +370,22 @@ class TetherService : Service() {
      * 只在"怎么拿到桥"上不同，拿到之后完全一样（历史教训：这段曾经各写一份，
      * 改一处忘一处）。
      */
-    private suspend fun startSession(b: MtpBridge) {
+    private suspend fun startSession(b: MtpBridge, token: Long) {
+        if (!isCurrent(token)) return
+        bridge = b
         // 连上就顺手回收一次：只删"相册已有副本 + 满 24 小时"的私有原图。
         // 不下手的话每拍一轮就多上百 MB（用户 2026-10-21 反馈的存储问题）。
         withContext(Dispatchers.IO) {
             runCatching { TetherStore.reclaim(this@TetherService, minAgeMs = DAY_MS) }
                 .onFailure { DebugLog.i("store| 自动回收跳过：${it.message}") }
         }
-        bridge = b
+        if (!isCurrent(token)) return
         TetherBus.profile.value = b.profile
         val dir = File(filesDir, "tether").apply { mkdirs() }
-        val s = TetherSession(b, dir, listener = SessionListener(b.displayName))
+        val s = TetherSession(b, dir, listener = SessionListener(b.displayName, token))
         session = s
         TetherBus.state.value = TetherBus.State.Connected(b.displayName, 0, 0)
-        runWatchLoop(s)
+        runWatchLoop(s, b, token)
     }
 
     /**
@@ -249,7 +395,9 @@ class TetherService : Service() {
      */
     private fun connectWifi(host: String, port: Int) {
         resetSession()
-        scope.launch {
+        val token = epoch
+        connectionJob = scope.launch {
+            var opened: PtpIpBridge? = null
             try {
                 TetherBus.state.value = TetherBus.State.Connecting("WiFi · $host")
                 // M13b-1：三形态网络判定（相机热点直连 / 手机热点反向联机 /
@@ -267,67 +415,55 @@ class TetherService : Service() {
                     "（相机菜单${CameraProfiles.UNKNOWN_NIKON.menuPathText}，" +
                     "IP 用默认 ${CameraProfile.DEFAULT_NIKON_AP_HOST}）")
                 DebugLog.i("tether| 网络形态=${binding.mode} 绑定=${binding.network}")
-                // ★ 配对窗口（2026-10-15 密集探测实证）：Z30 的 infra 通道只在相机
-                // 显示"正在与计算机配对"时开放 PTP/IP 握手（窗口 ~17s，任意 GUID 都
-                // ACK）；窗口外 TCP 超时，手动开 Wi-Fi 的既有连接态一律 InitFail(1)。
-                // ⇒ 连接语义 = 密集重试等窗口，不是一次性尝试。
-                // 两种形态的等待：相机热点（网络已就绪，连不上 = 相机没开服务）
-                // 用短超时快速失败；手机热点要等配对窗口，保留长等待。
-                val isCameraAp = binding.mode == NetBinding.Mode.WIFI
-                val waitMs = if (isCameraAp) HOTSPOT_FAIL_MS else PAIRING_WAIT_MS
+                // 正式入口仍为相机热点。网络绑定形态不能证明相机工作模式，
+                // 也不能靠等待握手窗口代替 WTU 配对与传输任务协议。
                 val guid = PtpIpBridge.loadGuid(this@TetherService)
-                val deadline = System.currentTimeMillis() + waitMs
+                val deadline = SystemClock.elapsedRealtime() + HOTSPOT_FAIL_MS
                 var attempt = 0
                 var b: PtpIpBridge? = null
-                while (b == null && !stopping.get() &&
-                       System.currentTimeMillis() < deadline) {
+                while (b == null && isCurrent(token) &&
+                       SystemClock.elapsedRealtime() < deadline) {
                     attempt++
                     try {
                         b = withContext(Dispatchers.IO) {
-                            PtpIpBridge(binding.network, host, port, guid)
+                            PtpIpBridge(binding.network, host, port, guid).also { opened = it }
                         }
                     } catch (e: PtpException) {
                         // InitFail：TCP 通但相机拒绝（未配对 / 不在配对等待态）
                         if (attempt == 1 || attempt % 10 == 0) DebugLog.i(
                             "tether| 连接重试 attempt=$attempt（${e.message}）")
-                        TetherBus.state.value = TetherBus.State.Connecting(
-                            if (isCameraAp) "正在连接相机…"
-                            else "等待相机配对窗口…请在相机上走到「正在与计算机配对」页并停住")
+                        TetherBus.state.value = TetherBus.State.Connecting(host)
                         delay(RETRY_INTERVAL_MS)
                     } catch (e: IOException) {
                         // TCP 不通：相机 Wi-Fi 未开 / 向导中断网重连中
-                        TetherBus.state.value = TetherBus.State.Connecting(
-                            if (isCameraAp) "正在连接相机…"
-                            else "相机 Wi-Fi 未就绪，等待配对窗口…")
+                        TetherBus.state.value = TetherBus.State.Connecting(host)
                         delay(RETRY_INTERVAL_MS)
                     }
                 }
                 if (b == null) {
                     throw IOException(
-                        if (isCameraAp)
-                            "连不上相机——请确认相机已选" +
-                            CameraProfiles.UNKNOWN_NIKON.menuPathText +
-                            "并显示热点，且手机已连入该热点（IP 默认 " +
-                            CameraProfile.DEFAULT_NIKON_AP_HOST + "）"
-                        else
-                            "等待相机配对窗口超时——请在相机上重走「连接到PC → 网络设定 → " +
-                            "创建配置文件」，连上热点后停在显示「正在与计算机配对」的页面，" +
-                            "再点一次连接")
+                        "连不上相机——请确认相机已选" +
+                        CameraProfiles.UNKNOWN_NIKON.menuPathText +
+                        "并显示热点，且手机已连入该热点（IP 默认 " +
+                        CameraProfile.DEFAULT_NIKON_AP_HOST + "）")
                 }
                 DebugLog.i("tether| 连接建立 attempt=$attempt（${binding.mode}）")
-                startSession(b)
+                if (isCurrent(token)) startSession(b, token)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PtpException) {
                 // 相机协议层拒绝（如 OpenSession 0x2005）：给用户菜单切换指引
                 DebugLog.e("tether| WiFi 连接被相机拒绝 $host:$port", e)
-                TetherBus.state.value = TetherBus.State.Failed(
-                    "相机拒绝了连接（${e.message}）——请确认相机 Wi-Fi 服务来源，" +
-                    "可改用菜单「连接到电脑」建立 Wi-Fi 连接后重试")
+                if (isCurrent(token)) TetherBus.state.value = TetherBus.State.Failed(
+                    "相机拒绝了连接（${e.message}）。请结束相机当前连接，" +
+                    "改用「连接到智能设备 → Wi-Fi 连接」的相机热点后重试")
             } catch (e: Exception) {
                 DebugLog.e("tether| WiFi 连接失败 $host:$port", e)
-                TetherBus.state.value = TetherBus.State.Failed(
+                if (isCurrent(token)) TetherBus.state.value = TetherBus.State.Failed(
                     e.message ?: "连接失败，请检查相机 Wi-Fi 与热点连接")
+            } finally {
+                runCatching { opened?.close() }
+                if (bridge === opened) bridge = null
             }
         }
     }
@@ -336,57 +472,64 @@ class TetherService : Service() {
      * 监听主循环：2s 轮询差分；事件线程只做加速器（踢空无害，差分幂等）。
      * Wi-Fi 没有"拔线广播"，循环异常即落 Failed 收尾，不静默死亡。
      */
-    private suspend fun runWatchLoop(s: TetherSession) {
+    private suspend fun runWatchLoop(s: TetherSession, b: MtpBridge, token: Long) {
         val eventThread = scope.launch(Dispatchers.IO) {
-            val b = bridge
-            while (b != null && !stopping.get()) {
+            while (isCurrent(token)) {
                 if (b.nextEvent() == null) break   // 通道关闭 → 退纯轮询
                 tick.trySend(Unit)
             }
         }
         try {
-            while (!stopping.get() && scope.isActive) {
+            while (isCurrent(token) && currentCoroutineContext().isActive) {
                 withContext(Dispatchers.IO) { s.syncOnce() }
                 withTimeoutOrNull(2000) { tick.receive() }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!stopping.get()) {
+            if (isCurrent(token)) {
                 DebugLog.e("tether| 监听循环异常终止", e)
                 // UI 只给一步动作，技术细节留在日志堆栈里（尼康未开放第三方开 Wi-Fi
                 // 的接口，SnapBridge 走 BLE 配对，本项目尚未实现）
                 TetherBus.state.value = TetherBus.State.Failed(
-                    "若连接断开，请重新打开相机 Wi-Fi")
+                    if (wifiMode) "连接已中断，请重新打开相机 Wi-Fi 后连接"
+                    else e.message ?: "USB 连接已中断，请检查线缆和相机后重连")
             }
         } finally {
             eventThread.cancel()
         }
     }
 
-    private inner class SessionListener(private val deviceName: String) :
+    private inner class SessionListener(private val deviceName: String, private val token: Long) :
         TetherSession.Listener {
-        override fun onCardCount(count: Int) = update(count, null)
-        override fun onDownloadStart(name: String) = update(
-            session?.cardCount ?: 0, name)
+        override fun onCardCount(count: Int) { scope.launch { update(count, null) } }
+        override fun onDownloadStart(name: String) {
+            scope.launch { update(session?.cardCount ?: 0, name) }
+        }
         override fun onDownloaded(file: File, pending: Int) {
-            val n = session?.downloaded ?: 0
-            update(session?.cardCount ?: 0, null)
-            TetherBus.downloads.tryEmit(TetherBus.Downloaded(file, pending))
-            // 原图再往系统相册存一份（2026-10-21 用户点单）。放 IO 线程、失败不影响
-            // 联机：存相册是附加动作，不能因为权限/空间问题打断下载循环。
-            scope.launch(Dispatchers.IO) {
-                if (GallerySaver.saveJpeg(this@TetherService, file)) {
-                    DebugLog.i("gallery| 已存相册 ${file.name}")
-                } else if (GallerySaver.isJpeg(file.name)) {
-                    TetherBus.gallerySaveFailure.value = android.os.SystemClock.elapsedRealtimeNanos()
+            // IO 回调先回到生命周期所在的主线程，再检查代次和发布；避免
+            // 检查与发布之间被取消/换通道插入，导致停止后旧图仍自动打开。
+            scope.launch {
+                if (!isCurrent(token)) return@launch
+                val n = session?.downloaded ?: 0
+                update(session?.cardCount ?: 0, null)
+                TetherBus.downloads.tryEmit(TetherBus.Downloaded(file, pending))
+                // 原图再往系统相册存一份（2026-10-21 用户点单）。放 IO 线程、失败不影响
+                // 联机：存相册是附加动作，不能因为权限/空间问题打断下载循环。
+                scope.launch(Dispatchers.IO) {
+                    if (GallerySaver.saveJpeg(this@TetherService, file)) {
+                        DebugLog.i("gallery| 已存相册 ${file.name}")
+                    } else if (GallerySaver.isJpeg(file.name)) {
+                        TetherBus.gallerySaveFailure.value = android.os.SystemClock.elapsedRealtimeNanos()
+                    }
                 }
+                DebugLog.i("tether| 累计下载 $n 张" +
+                        if (pending > 0) "（待传 $pending）" else "")
             }
-            DebugLog.i("tether| 累计下载 $n 张" +
-                    if (pending > 0) "（待传 $pending）" else "")
         }
 
         private fun update(cardCount: Int, downloading: String?) {
+            if (!isCurrent(token)) return
             val n = session?.downloaded ?: 0
             TetherBus.state.value = if (downloading != null) {
                 TetherBus.State.Downloading(deviceName, downloading, cardCount, n)
@@ -401,9 +544,13 @@ class TetherService : Service() {
             if (stopService) stopSelf()
             return
         }
+        epoch++
+        connectionJob?.cancel()
+        permWatch?.cancel()
         runCatching { bridge?.close() }
         bridge = null
         session = null
+        usbDeviceName = null
         TetherBus.profile.value = CameraProfiles.UNKNOWN
         TetherBus.state.value = TetherBus.State.Idle
         if (stopService) {
@@ -435,8 +582,11 @@ class TetherService : Service() {
         private const val ACTION_USB_PERMISSION =
             "com.colortrace.poc.tether.USB_PERMISSION"
         private const val ACTION_CONNECT_WIFI = "com.colortrace.poc.tether.CONNECT_WIFI"
+        private const val ACTION_PHONE_HOTSPOT = "com.colortrace.poc.tether.PHONE_HOTSPOT"
+        private const val EXTRA_AFTER_PAIR = "after_pair"
         private const val EXTRA_HOST = "host"
         private const val EXTRA_PORT = "port"
+        private const val EXTRA_EPOCH = "epoch"
         const val DEFAULT_PORT = 15740
 
         /** USB 授权回包等待上限。系统弹窗通常 1s 内出现，12s 足够；超过就是
@@ -446,17 +596,23 @@ class TetherService : Service() {
         /** 自动回收私有原图的年龄门槛（刚拍的可能还在编辑，不碰）。 */
         private const val DAY_MS = 24 * 60 * 60 * 1000L
 
-        /** ★ 配对窗口等待上限：相机配对向导的窗口实测 ~17s，但用户操作有
-         *  快有慢，给 2.5 分钟（窗口外 TCP 超时 2s/次 + 0.6s 间隔 ≈ 3s/轮）。
-         *  ⚠️ 仅用于手机热点（LOCAL）形态；相机热点（WIFI）走 [HOTSPOT_FAIL_MS]。 */
-        private const val PAIRING_WAIT_MS = 150_000L
-
         /** 相机热点（WIFI）形态的快速失败上限：网络与 IP 都已就绪，连不上就是
          *  相机没开服务——12s 足够容忍相机慢启动，不给用户干等的观感。 */
         private const val HOTSPOT_FAIL_MS = 12_000L
 
         /** 配对窗口探测间隔（0.4s 实测可用，留余量）。 */
         private const val RETRY_INTERVAL_MS = 600L
+
+        fun startPhoneHotspot(ctx: Context, host: String, afterPair: Boolean = false) {
+            ensureChannel(ctx)
+            try {
+                ctx.startForegroundService(Intent(ctx, TetherService::class.java)
+                    .setAction(ACTION_PHONE_HOTSPOT).putExtra(EXTRA_HOST, host)
+                    .putExtra(EXTRA_AFTER_PAIR, afterPair))
+            } catch (e: Exception) {
+                TetherBus.state.value = TetherBus.State.Failed("手机热点服务启动失败：${e.message}")
+            }
+        }
 
         fun start(ctx: Context) {
             ensureChannel(ctx)

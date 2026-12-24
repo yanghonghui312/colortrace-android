@@ -17,7 +17,8 @@ object TetherBus {
         data object NoDevice : State
 
         /** 正在建立连接（WiFi 握手中，M13a）。 */
-        data class Connecting(val deviceName: String) : State
+        data class Connecting(val deviceName: String, val hint: String? = null,
+                              val recovering: Boolean = false) : State
 
         /** 已找到相机，等用户在系统弹窗里授权。 */
         data class NeedPermission(val deviceName: String) : State
@@ -38,7 +39,7 @@ object TetherBus {
         ) : State
 
         /** 连接失败（授权被拒/PTP 会话打不开等），可重试。 */
-        data class Failed(val message: String) : State
+        data class Failed(val message: String, val phoneHost: String? = null) : State
     }
 
     val state = MutableStateFlow<State>(State.Idle)

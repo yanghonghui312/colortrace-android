@@ -5,6 +5,7 @@ ColorTrace 自有代码以 Apache-2.0 发布。随包组件和模型保留各自
 | 组件或资产 | 来源与许可 | 在本项目中的用途 |
 |---|---|---|
 | NP3 编解码、二进制模板及测试样本 | [ssssota/nikon-flexible-color-picture-control](https://github.com/ssssota/nikon-flexible-color-picture-control)，MIT；Copyright (c) 2025 TOMIKAWA Sotaro | TypeScript 格式布局与读写逻辑的 Kotlin 移植；13 个上游样本及解析期望值用于回归 |
+| Nikon PTP/IP 服务发现参考 | [Klinola/nivue](https://github.com/Klinola/nivue)，Apache-2.0 | Z30 手机热点 mDNS / DNS-SD 服务发现参考；详见 [联机指南](docs/z30-phone-hotspot.md) |
 | selfie_multiclass ONNX | [senty-au/selfie_multiclass_256x256-ONNX](https://huggingface.co/senty-au/selfie_multiclass_256x256-ONNX)，Apache-2.0 | 本地语义分割 |
 | YuNet ONNX | [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)，Apache-2.0 | 人脸定位 |
 | OpenCV Android | [OpenCV](https://opencv.org/)，Apache-2.0 | 图像处理与 DNN 推理 |

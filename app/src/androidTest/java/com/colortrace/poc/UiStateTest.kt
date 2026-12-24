@@ -362,4 +362,44 @@ class UiStateTest {
         click("不再继续")
         assertEquals(next.jobId, BatchResumeStore.load(ctx)!!.jobId)
     }
+
+    @Test fun phoneHotspotIsSeparateFromBothExistingModes() {
+        launch()
+        click("联机拍摄")
+        click("手机热点")
+        await("find camera without IP") { node { it.text?.toString() == "查找相机" } != null }
+        await("empty IP disables probe") {
+            val button = node { it.text?.toString() == "检测连接" } ?: return@await false
+            !button.isEnabled || button.parent?.isEnabled == false
+        }
+        click("相机热点")
+        await("camera hotspot address") { node { it.text?.toString() == "192.168.1.1" } != null }
+        click("USB 线缆")
+        await("USB button") { node { it.text?.toString() == "连接相机（USB 线缆）" } != null }
+    }
+
+    @Test fun helpSheetCanSwitchEveryPageThroughTheActualTetherEntry() {
+        launch()
+        click("联机拍摄")
+        click("帮助", description = true)
+        // 走真正的 ModalBottomSheet，不能直接在 Activity 的 setContent 中渲染
+        // CompatPage：后者没有包装 Context，无法捕获这次 ClassCastException。
+        val pages = listOf(
+            "快速上手" to "基本操作",
+            "追色与保护" to "追色方法",
+            "参数与曲线" to "精修面板",
+            "联机拍摄" to "连接相机",
+            "机型兼容" to "系统信息",
+            "关于" to "关于与诊断",
+            "机型兼容" to "系统信息",
+            "联机拍摄" to "连接相机",
+            "关于" to "关于与诊断",
+            "快速上手" to "基本操作",
+        )
+        for ((tab, heading) in pages) {
+            click(tab)
+            await("help page $tab") { node { it.text?.toString() == heading } != null }
+        }
+        assertFalse("Help switching must retain the host activity", activity!!.isFinishing)
+    }
 }

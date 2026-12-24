@@ -84,7 +84,7 @@ class TetherSessionTest {
     }
 
     @Test
-    fun sameNameAcrossHandlesNeverReDownloaded() {
+    fun sameNameAcrossHandlesKeepsBothPhotos() {
         val dir = newDir()
         val fake = FakeBridge()
         fake.pushPhoto("DSC_0001.JPG", 1)
@@ -93,11 +93,12 @@ class TetherSessionTest {
 
         fake.pushPhoto("DSC_0002.JPG", 2)
         assertEquals(1, s.syncOnce().size)
-        // 相机删了重拍产生同名句柄：名字已收过 → 不重复下载
+        // 双卡、文件夹或编号重置可能产生同名的另一张照片，不能按名字丢掉。
         fake.pushPhoto("DSC_0002.JPG", 77)
-        repeat(2) { assertTrue(s.syncOnce().isEmpty()) }
-        assertEquals(1, s.downloaded)
-        assertEquals(1, dir.listFiles()!!.size)
+        assertEquals(listOf("DSC_0002_2.JPG"), s.syncOnce().map { it.name })
+        assertTrue(s.syncOnce().isEmpty())
+        assertEquals(2, s.downloaded)
+        assertEquals(2, dir.listFiles()!!.size)
     }
 
     @Test
@@ -138,9 +139,10 @@ class TetherSessionTest {
     @Test
     fun emptyDownloadCountsAsFailure() {
         val dir = newDir()
+        var added = false
         val fake = object : MtpBridge {
             override val displayName = "Empty"
-            override fun listPhotoHandles(): IntArray = IntArray(1) { 1 }
+            override fun listPhotoHandles(): IntArray = if (added) intArrayOf(1) else intArrayOf()
             override fun photoInfo(handle: Int) = MtpPhoto(1, "DSC_0001.JPG", 8L)
             override fun download(photo: MtpPhoto, dest: File): Boolean {
                 dest.createNewFile()   // 0 字节 = importFile 未产出数据
@@ -151,8 +153,73 @@ class TetherSessionTest {
         }
         val s = TetherSession(fake, dir)
         s.syncOnce()
+        added = true
+        assertTrue(s.syncOnce().isEmpty())
         assertEquals("0 字节产物应按失败处理", 0, s.downloaded)
         assertFalse(File(dir, "DSC_0001.JPG").exists())
+    }
+
+    @Test
+    fun existingFileFromAnotherCameraIsNeverReusedOrDeleted() {
+        val dir = newDir()
+        val old = File(dir, "DSC_0001.JPG").apply { writeText("previous camera") }
+        val fake = FakeBridge()
+        val s = TetherSession(fake, dir)
+        s.syncOnce()
+        fake.pushPhoto(old.name, 1)
+        val got = s.syncOnce().single()
+        assertEquals("DSC_0001_2.JPG", got.name)
+        assertEquals("previous camera", old.readText())
+        assertEquals(8L, got.length())
+    }
+
+    @Test
+    fun incompleteTransferIsRetriedAndNeverPublished() {
+        val dir = newDir()
+        val fake = FakeBridge()
+        val s = TetherSession(fake, dir)
+        s.syncOnce()
+        fake.info[1] = MtpPhoto(1, "DSC_SHORT.JPG", 100L)
+        repeat(3) { assertTrue(s.syncOnce().isEmpty()) }
+        assertEquals(0, s.downloaded)
+        assertTrue(dir.listFiles().isNullOrEmpty())
+    }
+
+    @Test
+    fun transientObjectInfoFailureDoesNotLoseNewPhoto() {
+        val dir = newDir()
+        var added = false
+        var first = true
+        val fake = object : MtpBridge {
+            override val displayName = "Delayed metadata"
+            override fun listPhotoHandles() = if (added) intArrayOf(1) else intArrayOf()
+            override fun photoInfo(handle: Int): MtpPhoto {
+                if (first) { first = false; throw java.io.IOException("busy") }
+                return MtpPhoto(handle, "LATE.JPG", 3)
+            }
+            override fun download(photo: MtpPhoto, dest: File): Boolean {
+                dest.writeBytes(byteArrayOf(1, 2, 3)); return true
+            }
+            override fun nextEvent(): Int? = null
+            override fun close() {}
+        }
+        val s = TetherSession(fake, dir)
+        s.syncOnce()
+        added = true
+        assertTrue(s.syncOnce().isEmpty())
+        assertEquals("LATE.JPG", s.syncOnce().single().name)
+        assertEquals(1, s.downloaded)
+    }
+
+    @Test
+    fun invalidCameraFilenameCannotEscapeDownloadDirectory() {
+        val dir = newDir()
+        val fake = FakeBridge()
+        val s = TetherSession(fake, dir)
+        s.syncOnce()
+        fake.pushPhoto("../ESCAPE.JPG", 1)
+        assertTrue(s.syncOnce().isEmpty())
+        assertTrue(dir.listFiles().isNullOrEmpty())
     }
 
     @Test

@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.colortrace.DebugLog
 import com.colortrace.compat.DeviceCompat
 import com.colortrace.tether.TetherStore
@@ -306,14 +307,24 @@ private fun TetherPage() {
         )
         Entry(
             "USB 连接",
-            "用数据线连接尼康相机（Z 系列实测），相机上选择 MTP / PTP 连接方式，" +
-                    "然后在主界面切到「联机」页。",
+            "用支持数据传输的 OTG 线连接相机，选择 MTP / PTP 照片传输方式，" +
+                    "然后切到「联机」页。目前实机验证的是尼康 Z30；其他机型按 USB 接口能力识别，" +
+                    "若连接时无法拍摄，该机型暂不支持此联机方式。",
         )
         Entry(
             "Wi-Fi 连接（相机开热点）",
             "相机菜单「连接到智能设备 → Wi-Fi 连接」开热点（屏显 SSID 与密码），" +
                     "手机连入该热点后在联机页连接（IP 用默认 192.168.1.1 即可）——" +
                     "连接相机热点后手机无法上网；需要边联机边上网请改用 USB 线缆。",
+        )
+        Entry(
+            "手机热点（Z30 实验功能）",
+            "开启手机热点，在相机「连接到计算机」中新建配置并加入热点。填写相机获得的 IP。" +
+                    "首次配对请选择「尝试配对」，按相机显示输入验证码并在机身确认。" +
+                    "机身显示配对完成后按 OK，等待自动重连。已有配置请选「连接已配对相机」。" +
+                    "热点地址改变可点「查找相机」。检测连接只查询无线服务。" +
+                    "连接后自动接收 JPEG，切到调色页或后台也能继续。可手动勾选多张，或在机身开启「自动上传」。相册 Colortrace 核验成功后逐张回执。" +
+                    "5 GHz 请在系统个人热点里选择频段，找不到热点时可切回 2.4 GHz。切换后重新查找相机。",
         )
         Entry(
             "联机时相机自己断线",
@@ -347,7 +358,9 @@ private fun CompatPage() {
     // 自检要读 PowerManager / PackageManager，记住一次即可，别每次重组都查
     var checks by remember { mutableStateOf(emptyList<DeviceCompat.Check>()) }
     var refresh by remember { androidx.compose.runtime.mutableIntStateOf(0) }
-    val lifecycle = (ctx as androidx.activity.ComponentActivity).lifecycle
+    // ModalBottomSheet 提供的是 ContextThemeWrapper；生命周期从组合环境获取，
+    // 不能把弹层的 Context 强转为 Activity（相邻页预加载也会触发这里）。
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) refresh++

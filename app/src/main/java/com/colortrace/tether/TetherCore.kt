@@ -1,9 +1,10 @@
 package com.colortrace.tether
 
-import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.mtp.MtpDevice
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
 import com.colortrace.DebugLog
 import java.io.File
 import java.io.IOException
@@ -14,7 +15,7 @@ import java.io.IOException
  *  1. [MtpBridge]：把 MtpDevice 包成可测替身（签名不出现 android.mtp 类型），真身
  *     [AndroidMtpBridge] 负责 USB 设备识别与下载落盘；
  *  2. [TetherSession]：纯逻辑差分下载会话——首轮只记忆存量（卡里可能上千张），之后
- *     只下没见过的；差分与去重按**文件名**（句柄跨重连会变，DSC_xxxx 稳定）。
+ *     只下没见过的；同一会话按句柄去重，同名的新对象独立落盘。
  *
  * 线程归 [TetherService]；[TetherSession] 自身无线程、无 Android 依赖（除 File），
  * 插桩里喂 Fake bridge + 临时目录即可覆盖状态机。
@@ -50,9 +51,9 @@ interface MtpBridge : AutoCloseable {
     fun download(photo: MtpPhoto, dest: File): Boolean
 
     /**
-     * 阻塞等下一个 PTP 事件；有对象事件返回其句柄，通道不可用/已关闭返回
-     * null（调用方自然退出事件线程）。事件只做"立刻再轮询一轮"的加速器——
-     * 正确性完全不依赖它。
+     * 阻塞等下一个 PTP 事件；相关事件返回非空刷新信号（可能是句柄或占位值，
+     * 不能拿来下载），通道不可用/已关闭返回 null。事件只做"立刻再轮询一轮"
+     * 的加速器，正确性不依赖它。
      */
     fun nextEvent(): Int?
 }
@@ -61,7 +62,7 @@ interface MtpBridge : AutoCloseable {
 class AndroidMtpBridge(device: UsbDevice, usbManager: UsbManager) : MtpBridge {
 
     private val mtp = MtpDevice(device)
-    private val connection = usbManager.openDevice(device)
+    private val eventCancellation = CancellationSignal()
 
     override val displayName: String
 
@@ -75,67 +76,66 @@ class AndroidMtpBridge(device: UsbDevice, usbManager: UsbManager) : MtpBridge {
     private var lastEnumSig = ""
 
     init {
+        val connection = usbManager.openDevice(device)
         if (connection == null) throw IOException("无法打开 USB 连接（被其他应用占用？）")
-        // open=false 常见原因：①相机在 MTP/大容量档而非 PTP 档；
-        // ②系统"MTP 主机"正占用接口（通知栏会显示"正在访问相机的文件"）
+        // MtpDevice 同时支持 PTP/MTP；MSC、UVC、厂商遥控模式是不同通道。
+        // open 接管 connection 的所有权，失败时框架也会关闭它。
         if (!mtp.open(connection)) {
-            connection.close()
             throw IOException(
-                "PTP 会话打开失败：相机可能被系统\"文件\"应用占用——" +
-                "拔掉重插并在弹出的选择器里选 colortrace 再试")
+                "相机 PTP/MTP 会话打开失败，请确认相机处于照片传输模式；" +
+                "若被系统「文件」或其他相机应用占用，先退出它，再拔线重插并选择追色引擎")
         }
         // USB 端没有方言差异，机型只用于文案/能力展示；识别不到不报错
-        val info = runCatching { mtp.deviceInfo }.getOrNull()
-        profile = CameraProfiles.resolve(null, info?.model, info?.manufacturer)
+        val info = try {
+            mtp.deviceInfo ?: throw IOException("相机未返回设备信息，请检查 USB 模式或重新连接")
+        } catch (e: Exception) {
+            mtp.close()
+            throw e
+        }
+        profile = CameraProfiles.resolve(null, info.model, info.manufacturer)
         // 显示名：机型表全名（"尼康 Z30"）优先，与 Wi-Fi 通道口径一致；
         // 未知机型才退回 MTP 的厂商+型号串
-        val mtpName = listOfNotNull(info?.manufacturer, info?.model)
+        val mtpName = listOfNotNull(info.manufacturer, info.model)
             .filter { it.isNotBlank() }.joinToString(" ")
         displayName = profile.takeUnless { it.isFallback }?.fullName
             ?.takeIf { it.isNotBlank() }
             ?: mtpName.ifBlank { "相机" }
         DebugLog.i("tether| 已连接 $displayName（机型=${profile.id} " +
                 "${profile.confidence.label}）")
+        DebugLog.i("tether| USB 能力 operations=" + info.operationsSupported.joinToString(",") {
+            "0x%04x".format(it)
+        })
     }
 
     override fun listPhotoHandles(): IntArray {
-        val sids = mtp.storageIds ?: return IntArray(0)
-        val out = ArrayList<Int>()
-        var viaFilter = false
-        for (sid in sids) {
-            // 首选：JPEG 格式码服务端过滤（1 次调用直达照片句柄）
-            var hs = mtp.getObjectHandles(sid, FORMAT_JPEG, 0)
-            if (hs == null || hs.isEmpty()) {
-                hs = mtp.getObjectHandles(sid, FORMAT_JPEG, 0xFFFFFFFF.toInt())
-            }
-            if (hs != null && hs.isNotEmpty()) {
-                viaFilter = true
-                out.addAll(hs.toList())
-                continue
-            }
-            // 兜底（HEIF-only 卡等）：全对象句柄，photoInfo 甄别
-            var all = mtp.getObjectHandles(sid, 0, 0)
-            if (all == null || all.isEmpty()) {
-                all = mtp.getObjectHandles(sid, 0, 0xFFFFFFFF.toInt())
-            }
-            if (all != null) out.addAll(all.toList())
+        val sids = mtp.storageIds
+        val out = UsbCameraSupport.enumerate(sids) { sid, format, parent ->
+            mtp.getObjectHandles(sid, format, parent)
         }
-        val sig = "storage=${sids.size} jpegFilter=$viaFilter handles=${out.size}"
+        val sig = "storage=${sids?.size} handles=${out.size}"
         if (sig != lastEnumSig) {
             lastEnumSig = sig
             DebugLog.i("tether| 句柄枚举 $sig")
         }
-        return out.toIntArray()
+        return out
     }
 
     override fun photoInfo(handle: Int): MtpPhoto? {
-        val info = mtp.getObjectInfo(handle) ?: return null
+        val info = mtp.getObjectInfo(handle)
+            ?: throw IOException("相机暂未返回照片信息")
         if (!isPhoto(info.name)) return null
         return MtpPhoto(handle, info.name, info.compressedSize.toLong())
     }
 
     override fun download(photo: MtpPhoto, dest: File): Boolean =
-        runCatching { mtp.importFile(photo.handle, dest.absolutePath) }
+        runCatching {
+            // FD 重载明确支持应用私有目录；路径重载的 API 契约要求外部存储。
+            ParcelFileDescriptor.open(dest,
+                ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_CREATE or
+                        ParcelFileDescriptor.MODE_TRUNCATE).use { fd ->
+                mtp.importFile(photo.handle, fd)
+            }
+        }
             .onFailure { DebugLog.e("tether| importFile 失败 ${photo.name}", it) }
             .getOrDefault(false)
 
@@ -143,14 +143,8 @@ class AndroidMtpBridge(device: UsbDevice, usbManager: UsbManager) : MtpBridge {
         return try {
             var result: Int? = null
             while (result == null) {
-                val ev = mtp.readEvent(null) ?: break   // 通道关闭 → 转纯轮询
-                // 只有对象事件才取 objectHandle（非对象事件取它会抛
-                // "Cannot obtain objectHandle"，实测 Z30 持续发 DevicePropChanged
-                // 等）。事件仅用于踢轮询（排队余量以重新枚举为准，见 TetherSession
-                // 三修）——数值语义不作依赖；0x4008（RequestObjectTransfer）虽带
-                // 句柄但 MtpEvent 取它照样抛（Z30 实测），必须排除。
-                val h = if (ev.eventCode in OBJECT_EVENTS) ev.objectHandle else 0
-                if (h != 0) result = h
+                val ev = mtp.readEvent(eventCancellation)
+                if (UsbCameraSupport.shouldRefresh(ev.eventCode)) result = 1
             }
             result
         } catch (e: Exception) {
@@ -160,24 +154,13 @@ class AndroidMtpBridge(device: UsbDevice, usbManager: UsbManager) : MtpBridge {
     }
 
     override fun close() {
+        // 先取消阻塞事件读取，再释放框架设备，避免关闭时与事件线程互等。
+        eventCancellation.cancel()
         runCatching { mtp.close() }
-        runCatching { connection?.close() }
     }
 
     companion object {
-        /** JPEG 的 PTP 格式码 = 0x3801（EXIF/JPEG）。⚠️ 旧值 0x3808 是 PICT——
-         *  Z30 USB 实测该过滤恒回空、一直靠全量兜底链在工作（见本文件双档
-         *  策略与 dev-log「M13a POC 落地」节）；2026-10-13 与 WiFi 端一起修正，
-         *  过滤若命中则首轮枚举更快，回空仍走兜底，行为兼容。 */
-        private const val FORMAT_JPEG = 0x3801
-        private val PHOTO_EXT = setOf("jpg", "jpeg", "heif", "hif")
-        /** 携带 objectHandle 参数的 PTP 事件码（ObjectAdded 0x4002/Removed
-         *  0x4003/InfoChanged 0x4006）——事件**仅用于踢轮询**（排队余量以重新
-         *  枚举为准，见 TetherSession 三修），数值语义不作依赖。注意 0x4008
-         *  （RequestObjectTransfer）虽带句柄参数，但框架 MtpEvent 取它照样抛
-         *  "Cannot obtain objectHandle"（Z30 实测）——必须排除，否则事件线程
-         *  会被炸掉退化为纯轮询。 */
-        private val OBJECT_EVENTS = setOf(0x4001, 0x4002, 0x4006)
+        private val PHOTO_EXT = setOf("jpg", "jpeg", "heif", "heic", "hif")
 
         /** 扩展名过滤是跨厂商的鲁棒键（HEIF 的 PTP 格式码各固件不一，不硬编码）。 */
         fun isPhoto(name: String): Boolean {
@@ -186,24 +169,27 @@ class AndroidMtpBridge(device: UsbDevice, usbManager: UsbManager) : MtpBridge {
             return name.substring(dot + 1).lowercase() in PHOTO_EXT
         }
 
-        /** 找相机：优先 Still Image 接口类（PTP）设备；否则恰好唯一 USB 设备也认
-         *  （用户是特意插线进来的）。零台或多头无标识 → null（UI 走指引态）。 */
+        /** 按框架支持的接口能力找相机；多台设备时由调用方提示保留本次相机。 */
         fun findCamera(usbManager: UsbManager): UsbDevice? {
             val all = usbManager.deviceList.values.toList()
             for (d in all) {
                 val classes = (0 until d.interfaceCount)
-                    .joinToString("/") { d.getInterface(it).interfaceClass.toString() }
+                    .joinToString("/") {
+                        val iface = d.getInterface(it)
+                        "${iface.interfaceClass}:${iface.interfaceSubclass}:${iface.interfaceProtocol}" +
+                                " ep=${iface.endpointCount}"
+                    }
                 DebugLog.i("tether| USB 候选 ${d.deviceName} " +
                         "vid=${d.vendorId} pid=${d.productId} 接口类=[$classes] " +
                         "product=${d.productName}")
             }
-            val still = all.filter { d ->
-                (0 until d.interfaceCount).any {
-                    d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE
-                }
-            }
-            if (still.isNotEmpty()) return still.first()
-            return if (all.size == 1) all[0] else null
+            val candidates = UsbCameraSupport.candidates(all)
+            if (candidates.size > 1) throw IOException(
+                "检测到多台 PTP/MTP 设备，请只保留本次使用的相机后重试")
+            if (candidates.isEmpty() && all.isNotEmpty()) throw IOException(
+                "已检测到 USB 设备，但没有可用的 PTP/MTP 相机接口。" +
+                        "请检查相机 USB 模式；充电、USB 视频、大容量存储和厂商遥控模式不能直接用于通用传图")
+            return candidates.singleOrNull()
         }
     }
 }
@@ -214,8 +200,8 @@ class AndroidMtpBridge(device: UsbDevice, usbManager: UsbManager) : MtpBridge {
  *  - **句柄级增量**（Z30 实测教训：全量走树 2533 对象要 27s，逐个 getObjectInfo
  *    的 USB 往返不可接受；句柄快照 1 次调用，首轮 prime 零 info 调用）；
  *  - 初次 syncOnce 只记忆存量（不下历史照片）；重连 = 新会话重新 prime；
- *  - 落盘 `dir/<相机原名>`，重名（磁盘已有）跳过下载直接回报；
- *  - 失败自动重试（句柄移出已知集），连败 3 次放弃该文件。
+ *  - 落盘优先保留原名，已有同名文件则分配新名字（双卡/换相机/编号重置不串图）；
+ *  - 先写临时文件并校验完整大小，再发布；失败按句柄重试，连败 3 次放弃。
  */
 class TetherSession(
     private val bridge: MtpBridge,
@@ -232,8 +218,7 @@ class TetherSession(
     }
 
     private val knownHandles = HashSet<Int>()
-    private val seenNames = HashSet<String>()
-    private val failures = HashMap<String, Int>()
+    private val failures = HashMap<Int, Int>()
     private var primed = false
 
     /**
@@ -269,20 +254,30 @@ class TetherSession(
         }
         val out = ArrayList<File>()
         for (h in handles) {
-            if (!knownHandles.add(h)) continue   // 旧句柄
-            val p = bridge.photoInfo(h) ?: continue   // 非照片（兜底句柄列表）
-            if (p.name in seenNames) continue   // 同名去重（跨轮询双通道并发）
-            listener.onDownloadStart(p.name)
-            val dest = File(dir, p.name)
+            if (h in knownHandles) continue
+            var name = "照片"
+            var partial: File? = null
             try {
-                if (!dest.exists()) {
-                    if (!bridge.download(p, dest) || dest.length() == 0L) {
-                        throw IOException("下载未产出数据")   // 通道无关措辞（USB importFile / WiFi getObject 共用）
-                    }
+                val p = bridge.photoInfo(h)
+                if (p == null) { knownHandles.add(h); continue }
+                name = p.name
+                if (name.isBlank() || name == "." || name == ".." ||
+                    name.any { it == '/' || it == '\\' || it == '\u0000' }) {
+                    throw IOException("相机返回了无效的照片文件名")
                 }
+                listener.onDownloadStart(name)
+                val dest = destination(name)
+                partial = File.createTempFile(".tether-", ".part", dir)
+                if (!bridge.download(p, partial) || partial.length() == 0L) {
+                    throw IOException("下载未产出数据")
+                }
+                if (p.size > 0 && partial.length() != p.size) {
+                    throw IOException("照片传输不完整：${partial.length()} / ${p.size} 字节")
+                }
+                if (!partial.renameTo(dest)) throw IOException("无法保存相机照片")
                 downloaded++
-                failures.remove(p.name)
-                seenNames.add(p.name)
+                failures.remove(h)
+                knownHandles.add(h)
                 // 连拍排队余量（2026-10-14 三修·终版）：下载完成后**重新枚举**
                 // 刷新 cardCount 再回调——下载期间新拍的照片入卡会立刻计入，
                 // 余量 = 本会话新增 − 已下载（事件计数口径已退役，见字段注释）
@@ -292,17 +287,30 @@ class TetherSession(
                 val pending = (cardCount - primeCardCount - downloaded).coerceAtLeast(0)
                 listener.onDownloaded(dest, pending)
                 out += dest
-                DebugLog.i("tether| 已下载 ${p.name}（${dest.length()}B）")
+                DebugLog.i("tether| 已下载 $name（${dest.length()}B）")
             } catch (e: Exception) {
-                dest.delete()
-                knownHandles.remove(h)   // 失败句柄移出已知集 → 下轮重试
-                val n = (failures[p.name] ?: 0) + 1
-                if (n >= MAX_RETRY) seenNames.add(p.name) else failures[p.name] = n
-                listener.onDownloadFailed(p.name, e)
-                DebugLog.e("tether| 下载失败 ${p.name}（第 $n 次）", e)
+                partial?.delete()
+                val n = (failures[h] ?: 0) + 1
+                if (n >= MAX_RETRY) { knownHandles.add(h); failures.remove(h) }
+                else failures[h] = n
+                listener.onDownloadFailed(name, e)
+                DebugLog.e("tether| 下载失败 $name（第 $n 次）", e)
             }
         }
         return out
+    }
+
+    private fun destination(name: String): File {
+        val original = File(dir, name)
+        if (!original.exists()) return original
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var suffix = 2
+        while (true) {
+            val candidate = File(dir, "${base}_${suffix++}$ext")
+            if (!candidate.exists()) return candidate
+        }
     }
 
     private companion object {

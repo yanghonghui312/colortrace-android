@@ -8,6 +8,12 @@ import com.colortrace.engine.FilmLayer
 import com.colortrace.engine.np3.Np3Recipe
 import com.colortrace.engine.np3.Np3ToneCurvePoint
 
+/** 新建来源/切换方法的滑块初值；恢复会话与撤销使用各自保存的参数。 */
+internal object EditorDefaults {
+    const val PROTECT_STRENGTH = 0.5f
+    fun strength(method: String): Float = if (method == "encoder") 0.65f else 0.5f
+}
+
 /** 任务只结束自己的令牌，预览完成不会清掉仍在运行的保存/来源任务。主线程使用。 */
 internal class UiOperations {
     enum class Kind(val priority: Int) { Render(0), Migration(1), Decode(2), Library(3), Source(4), Save(5) }

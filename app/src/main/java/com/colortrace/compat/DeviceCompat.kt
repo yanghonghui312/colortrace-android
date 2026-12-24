@@ -236,9 +236,9 @@ object DeviceCompat {
 
     /** 联机页 USB 页签的指引（第 ④ 步是 OTG 提示，只在该品牌有这个开关时出现）。 */
     fun usbSteps(oem: Oem): List<String> = buildList {
-        add("① 相机菜单把 USB 模式设为 PTP")
+        add("① 相机 USB 模式选择照片传输（PTP/MTP）；若有「MTP/PTP」选项请选择它，不选 USB 视频或 iPhone 模式")
         add("② OTG 线连接手机——弹出「打开方式」时选 colortrace（若被系统「文件」占用，先拔掉重插）")
-        add("③ 授权后拍一张，新照片自动传进手机")
+        add("③ 授权后在相机上拍一张，确认新照片传入；若连接时相机无法拍摄，该机型暂不支持此联机方式")
         if (oem.otgSwitchMatters) add("④ 插上没反应：${otgHint(oem)}")
     }
 

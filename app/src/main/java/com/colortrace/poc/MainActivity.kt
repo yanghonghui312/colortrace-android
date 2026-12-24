@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.colortrace.DebugLog
 import com.colortrace.poc.ui.ColortraceTheme
 import com.colortrace.poc.ui.EditScreen
@@ -175,7 +176,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     var showEdit by remember { mutableStateOf(false) }
     // 联机拍摄页（M11）：与编辑页平级的第三屏（欢迎屏入口进入）
     var showTether by remember { mutableStateOf(false) }
-    val lifecycle = (context as ComponentActivity).lifecycle
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var foreground by remember { mutableStateOf(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) }
     DisposableEffect(lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, _ ->
@@ -257,9 +258,9 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     var overlayImg by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
 
     // 参数（保护默认关：不一定每张照片都有人——有人时用户自己开）
-    var strength by remember { androidx.compose.runtime.mutableFloatStateOf(0.5f) }
+    var strength by remember { androidx.compose.runtime.mutableFloatStateOf(EditorDefaults.strength("encoder")) }
     var protect by remember { mutableStateOf(ProtectMode.OFF) }
-    var protectStrength by remember { androidx.compose.runtime.mutableFloatStateOf(1f) }   // 保护强度 0~1（桌面滑杆同语义）
+    var protectStrength by remember { androidx.compose.runtime.mutableFloatStateOf(EditorDefaults.PROTECT_STRENGTH) }
     var showMask by remember { mutableStateOf(false) }       // 显示保护区域（叠加层）
     // 方法档（P2.13）：选样片设备端 fit 用——encoder / reinhard / ot
     var fitMethod by remember { mutableStateOf("encoder") }
@@ -357,7 +358,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     }
 
     /** 主线程一次发布完整来源；准备过程不改变旧会话。 */
-    fun installSource(p: PreparedSource, extra: () -> Unit = {}) {
+    fun installSource(p: PreparedSource, resetStrength: Boolean = false, extra: () -> Unit = {}) {
         androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
             session = p.session
             sessionSampleUri = p.source.sampleUri
@@ -370,6 +371,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
             np3RecipeBase = p.np3
             protect = adoptProtect(p.session, protect)
             if (p.session.methodId in listOf("encoder", "reinhard", "ot")) fitMethod = p.session.methodId
+            if (resetStrength) strength = EditorDefaults.strength(p.session.methodId)
             extra()
         }
         DebugLog.i("来源更新 method=${p.session.methodId} variants=${p.session.bundleVariants.size} identity=${p.session.identityOnly}")
@@ -468,14 +470,13 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                     say("已移除云创预设，仍可精修和保存")
                     pushHistory("移除云创预设")
                 } else {
-                    installSource(prepared) {
+                    installSource(prepared, resetStrength = true) {
                         if (recipe != null) {
                             devValues = devValues + listOf("contrast", "highlights", "shadows",
                                 "whites", "blacks", "saturation").associateWith {
                                 com.colortrace.engine.DevelopSpec.BY_KEY[it]!!.def
                             }
                             devCurve = null
-                            strength = 1f
                         } else prepared.develop?.let { dev ->
                             developEnabled = dev.enabled
                             devValues = dev.values
@@ -612,7 +613,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                                 .onFailure { DebugLog.e("样片读取权限未能持久化", it) }
                         }
                         val prepared = EditorSourceLoader.sample(repo, uri.toString(), method, region)
-                        installSource(prepared)
+                        installSource(prepared, resetStrength = true)
                         showSourceSheet = false
                         showEdit = true
                         say("参考图解析完成（${methodLabelOf(prepared.session.methodId)}）——加入照片开始追色")
@@ -822,7 +823,8 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     var lastTetherInSession by remember { mutableStateOf(false) }
     LaunchedEffect(tetherState) {
         val inSession = tetherState is TetherBus.State.Connected ||
-                tetherState is TetherBus.State.Downloading
+                tetherState is TetherBus.State.Downloading ||
+                (tetherState as? TetherBus.State.Connecting)?.recovering == true
         if (lastTetherInSession && !inSession) {
             // 断线提示给一步动作（措辞用户定稿，2026-10-20）
             say(if (tetherState is TetherBus.State.Failed)
@@ -1024,7 +1026,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
         scope.launch {
             try {
                 val prepared = EditorSourceLoader.restore(repo, context, source)
-                installSource(prepared)
+                installSource(prepared, resetStrength = true)
                 pushHistory("切换到${methodLabelOf(newMethod)}")
                 say("已切换到 ${methodLabelOf(newMethod)}，正在重新追色")
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -1050,7 +1052,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
         scope.launch {
             try {
                 val prepared = EditorSourceLoader.sample(repo, uri, newMethod, region)
-                installSource(prepared)
+                installSource(prepared, resetStrength = true)
                 pushHistory("切换到${methodLabelOf(newMethod)}")
                 say("已切换到 ${methodLabelOf(newMethod)}，正在重新追色")
             } catch (ce: kotlinx.coroutines.CancellationException) {
