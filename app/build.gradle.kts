@@ -14,9 +14,9 @@ android {
         applicationId = "com.colortrace.poc"
         minSdk = 26
         targetSdk = 34
-        // 2026-10-22 用户要求：文案与交互收口后转 1.0，版本号在「关于」页可见
-        versionCode = 3
-        versionName = "1.0"
+        // 公开版 v1.1，覆盖升级时保持 applicationId 和签名一致
+        versionCode = 4
+        versionName = "1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // native 热循环（src/main/cpp）：LAB 转换的逐位等价移植，见 engine/NativeLab.kt

@@ -5,7 +5,7 @@
 **把一张参考图的色调、影调，追到你的照片上。**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0-blue)](https://github.com/yanghonghui312/colortrace-android/releases/tag/v1.0)
+[![Version](https://img.shields.io/badge/version-1.1-blue)](https://github.com/yanghonghui312/colortrace-android/releases/tag/v1.1)
 ![Platform](https://img.shields.io/badge/platform-Android-3DDC84?logo=android&logoColor=white)
 ![minSdk](https://img.shields.io/badge/minSdk-26-8BC34A)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)
@@ -20,13 +20,11 @@ Kotlin / C++ 实现，全部追色与图像推理在手机本机完成，**离�
   <img src="screenshots/demo.gif" width="640" alt="对比画布：原图（左）→ 追色后（右），右上角为参考图">
 </p>
 
-## v1.0
+## v1.1
 
-相较首个公开版本 v0.2-ui，本版新增云创 NP3 预设、USB / Wi-Fi 联机拍摄、可编辑曲线、混色器与色彩分级、撤销/重做和历史跳转，并更新界面、兼容性自检、失败提示及导出可靠性。
+尼康 Z30 使用原厂固件即可加入手机热点。完成首次配对后，打开机身「自动发送」，拍摄的 JPEG 会自动进入调色页。切到其他应用后可继续收图。请参阅 [配对与后台设置](docs/z30-phone-hotspot.md)。
 
-编码器推理、LUT 映射、精修和胶片处理减少了重复分配与计算；预览只处理有效请求，预设缩略图按需加载。实际耗时取决于图像、参数和设备，本版不承诺统一的提速比例。
-
-**下载**：[v1.0 Release](https://github.com/yanghonghui312/colortrace-android/releases/tag/v1.0)。分发 APK 面向 **64 位 ARM 手机（arm64-v8a），Android 8.0+**。源码也可构建 x86_64 模拟器版本。
+**下载**：[v1.1 Release](https://github.com/yanghonghui312/colortrace-android/releases/tag/v1.1)。分发 APK 面向 **64 位 ARM 手机（arm64-v8a），Android 8.0+**。源码也可构建 x86_64 模拟器版本。
 
 从 v0.2-ui 升级时直接覆盖安装，保留应用数据和预设库；先备份重要预设，安装失败时保留原应用。分发包沿用此前的 debug 签名，自行编译产生的 debug 签名通常不同。
 
@@ -37,7 +35,7 @@ Kotlin / C++ 实现，全部追色与图像推理在手机本机完成，**离�
   机内同源渲染——色调曲线（含压暗增饱和副作用）+ 影调 + 清晰度/锐化 +
   色彩混合器 + 色彩分级；与追色预设同库分类存放、互斥直套，强度滑杆/
   精修/胶片全部可用
-- **联机拍摄**：USB OTG（PTP）或 Wi-Fi（PTP/IP；main 分支新增 Z30 手机热点模式），照片自动传入编辑会话，
+- **联机拍摄**：USB OTG（PTP）或 Wi-Fi（PTP/IP；含 Z30 手机热点模式），照片自动传入编辑会话，
   按当前预设/精修/胶片出图；JPEG 原图另存相册，失败提示并保留私有原图
 - **分区保护**：selfie_multiclass 语义分割（皮肤/头发/衣物/背景）+ YuNet 人脸定位，
   人像追色不误伤肤色；任一路径失效自动回退点态色彩域锁定
@@ -54,7 +52,7 @@ Kotlin / C++ 实现，全部追色与图像推理在手机本机完成，**离�
 
 **v1.0 发布包**的实际验证机身为尼康 Z30（USB / 相机热点）；反向联机不在该发布包的已验证范围。其他机型仍需分别验证。
 
-**main 分支后续更新（2026-12-24，尚未另发 APK）**：修复帮助页闪退；完善 USB 设备识别、连接生命周期及照片保存；增加 Z30 原厂固件连接手机热点的联机收图入口、配对、发现、有限断线恢复及 JPEG 校验和回执。开发阶段在 Z30 与 vivo 测试机上验证了停留桌面时连续收图；长时间锁屏、跨网段自动恢复、其他机型仍未验收。详见 [Z30 手机热点联机指南](docs/z30-phone-hotspot.md)。
+**v1.1 更新**：修复帮助页闪退；完善 USB 设备识别、连接生命周期及照片保存；增加 Z30 原厂固件连接手机热点的联机收图入口、配对、发现、有限断线恢复及 JPEG 校验和回执。开发阶段在 Z30 与 vivo 测试机上验证了停留桌面时连续收图；长时间锁屏、跨网段自动恢复、其他机型仍未验收。详见 [Z30 手机热点联机指南](docs/z30-phone-hotspot.md)。
 
 ## 使用
 

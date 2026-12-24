@@ -85,7 +85,7 @@ std::vector<float>& scratch() {
 // develop（手动微调）整段：RGB → LAB → mapLab → RGB 一趟走完。
 //
 // 对应 DevelopTransform.apply（Kotlin）：原先要 2 次 JNI 往返（rgbToLab/labToRgb）
-// 加 Kotlin 的 mapLab 标量循环，每次滑块停顿约 0.8s（真机 V2324A 实测）。
+// 加 Kotlin 的 mapLab 标量循环，每次滑块停顿约 0.8s（真机实测）。
 // 这里把三步合成一个 C++ 循环，只做 1 次 JNI 调用、不建任何 Java 中间数组。
 //
 // 逐位纪律与 lab_conv.cpp 相同：float32、同序乘加、超越函数按 Kotlin 语义

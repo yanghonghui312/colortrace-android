@@ -45,7 +45,7 @@ enum class Oem(val label: String) {
  * 设备事实快照（诊断用）。只读系统公开属性，**不采集任何可识别个人的信息**
  * （没有 IMEI / 序列号 / 账号 / 手机号 / 已连 Wi-Fi 列表，也不申请对应权限）。
  *
- * @param label 品牌+型号（"vivo V2324A"），厂商名与型号重复时只留一份
+ * @param label 品牌+型号，厂商名与型号重复时只留一份
  * @param android "Android 16（API 36）"
  * @param abi 首选 ABI（"arm64-v8a"）；32 位机没有本包的原生库
  * @param usbHost 是否声明 android.hardware.usb.host（false ⇒ USB 联机不可用）

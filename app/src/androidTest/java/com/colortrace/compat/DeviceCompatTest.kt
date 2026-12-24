@@ -14,7 +14,7 @@ import org.junit.runner.RunWith
  *
  * 这层的输入全是 `Build.*` 字符串与 API 级别，所以**可以脱机验证**——不需要
  * 真的借到小米/OPPO/华为的机器，也能锁住"品牌认对没、指引给全没"。
- * 真机只有 vivo X100 Pro 的情况下，这是唯一能保证别家不出洋相的手段。
+ * 通过模拟设备信息，覆盖多品牌的兼容性判断。
  */
 @RunWith(AndroidJUnit4::class)
 class DeviceCompatTest {

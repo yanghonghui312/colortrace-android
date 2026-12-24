@@ -430,7 +430,7 @@ private fun AboutPage(onOpenLog: () -> Unit) {
                     "自训零样本编码器（6.6MB）。",
         )
         Entry("许可", "Apache-2.0（见仓库根 LICENSE）")
-        Entry("反馈与建议", "2398115885@qq.com")
+        Entry("反馈与建议", "https://github.com/yanghonghui312/colortrace-android/issues")
         Spacer(Modifier.height(4.dp))
         TextButton(onClick = onOpenLog) { Text("查看运行日志") }
     }
