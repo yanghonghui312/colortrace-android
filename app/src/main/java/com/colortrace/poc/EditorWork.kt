@@ -55,6 +55,8 @@ internal data class PreviewRenderRequest(
     val bitmap: Bitmap,
     val migration: TiledPipeline.Migration,
     val adjustments: EditorAdjustments,
+    val grainTarget: Pair<Int, Int> = bitmap.width to bitmap.height,
+    val masks: com.colortrace.engine.FineMasks? = null,
 )
 
 internal class SaveRequest private constructor(

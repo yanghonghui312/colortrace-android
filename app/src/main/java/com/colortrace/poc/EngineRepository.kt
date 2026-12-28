@@ -17,7 +17,18 @@ import com.colortrace.engine.EncoderPreset
 import com.colortrace.engine.LabConv
 import com.colortrace.engine.NativeKernels
 import com.colortrace.engine.RegionEngine
+import com.colortrace.engine.YuNetDetector
+import com.colortrace.engine.FaceMeshEngine
+import com.colortrace.engine.FaceMesh
+import com.colortrace.engine.FineMasks
+import com.colortrace.engine.DetectedFace
+import com.colortrace.engine.PortraitMasks
+import com.colortrace.engine.PreviewSegmentation
+import com.colortrace.engine.SkinSmoothing
 import com.colortrace.engine.SemanticSegmentation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import com.colortrace.engine.StatEngine
 import com.colortrace.engine.StatPresets
 import kotlin.math.roundToInt
@@ -307,6 +318,79 @@ class EngineRepository(private val context: Context) {
 
     private val encoderOnnx: ByteArray by lazy { assetBytes("encoder_cnn128.onnx") }
     private val selfieOnnx: ByteArray by lazy { assetBytes("selfie_multiclass.onnx") }
+    private val faceDetector by lazy { YuNetDetector(assetBytes("yunet.onnx")) }
+    private val meshEngine by lazy {
+        FaceMeshEngine(assetBytes("face_landmark.tflite"))
+    }
+
+    internal fun faceMeshes(image: Bitmap, boxes: List<DetectedFace>) =
+        if (boxes.isEmpty()) emptyList() else meshEngine.detect(image, boxes)
+
+    internal fun portraitMasks(
+        image: Bitmap, boxes: List<DetectedFace>,
+        net: Net? = selfieNet,
+        preview: PreviewSegmentation = PreviewSegmentation(),
+        locate: (Bitmap, List<DetectedFace>) -> List<FaceMesh?> = ::faceMeshes,
+    ): FineMasks {
+        val probabilities = preview.get(image, checkNotNull(net) { "人像语义分割不可用" }).second
+        return refinePortrait(image, boxes, probabilities, locate)
+    }
+
+    private fun refinePortrait(image: Bitmap, boxes: List<DetectedFace>, probabilities: FloatArray,
+                               locate: (Bitmap, List<DetectedFace>) -> List<FaceMesh?>): FineMasks {
+        val coarse = PortraitMasks.fromProbabilities(probabilities)
+        val meshes = try {
+            if (boxes.isEmpty()) emptyList() else locate(image, boxes).also { check(it.size == boxes.size) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DebugLog.e("五官定位不可用，保留语义蒙版", e)
+            List(boxes.size) { null }
+        }
+        val missing = boxes.filterIndexed { i, _ -> meshes[i] == null }
+        coarse.correctFaceLabels(missing)
+        return FineMasks.refine(image, coarse, meshes, missing).also {
+            it.notice?.let { message -> DebugLog.i("人像| $message") }
+        }
+    }
+
+    internal fun detectFaces(preview: Bitmap) = faceDetector.detect(preview)
+
+    /** 批处理和单张保存按同一 URI 重建预览尺度的蒙版，绝不套用其他照片的结果。 */
+    internal suspend fun exportSmoothing(uri: Uri, develop: Map<String, Float>?): SkinSmoothing? {
+        val amount = SkinSmoothing.amount(develop)
+        if (amount <= 0f) return null
+        val image = decodeCapped(uri, PREVIEW_MAX)
+        try {
+            val boxes = detectFaces(image)
+            if (boxes.isEmpty()) return null
+            // 仅重建蒙版时并行。分割网留在引擎线程，网格模型独立；不并发读同一 Bitmap。
+            val net = checkNotNull(selfieNet) { "人像语义分割不可用" }
+            val input = PortraitMasks.inputBytes(image)
+            val masks = coroutineScope {
+                val mesh = async(Dispatchers.Default) {
+                    try { Result.success(faceMeshes(image, boxes)) }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: Exception) { Result.failure(e) }
+                }
+                val probabilities = SemanticSegmentation.infer(net, input).second
+                val result = mesh.await()
+                refinePortrait(image, boxes, probabilities) { _, _ -> result.getOrThrow() }
+            }
+            return SkinSmoothing(masks, amount)
+        } finally { image.recycle() }
+    }
+
+    /** 空列表表示没有检测到人脸，null 表示检测器故障，仍可独立生成语义蒙版。 */
+    internal fun tryDetectFaces(preview: Bitmap, detect: (Bitmap) -> List<DetectedFace> = ::detectFaces) =
+        try {
+            detect(preview)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DebugLog.e("人脸定位失败，蒙版仍可使用语义分割", e)
+            null
+        }
 
     /** 语义分割网；缺失/失败时 region 档回退 chroma（不崩）——但**必须记日志**，
      *  否则"分割没跑"会静默消失，只剩下保护看起来没生效。 */
@@ -508,6 +592,7 @@ class EngineRepository(private val context: Context) {
         // .np3 后缀解析二进制后包装；kind="np3" 不是 Session kind，不走 loadPreset）
         if (root.optString("kind") == "np3") {
             val recipe = root.getJSONObject("recipe")
+            com.colortrace.engine.np3.Np3Codec.fromJson(recipe)
             val name = recipe.optString("name").ifBlank { fallbackName }
             return ImportedPreset(name, mapOf("np3" to recipe), null, emptyList())
         }
@@ -605,7 +690,7 @@ class EngineRepository(private val context: Context) {
         return bounds.outWidth to bounds.outHeight
     }
 
-    fun decodeCapped(uri: Uri, maxSide: Int): Bitmap {
+    fun decodeCapped(uri: Uri, maxSide: Int, onSourceSize: ((Int, Int) -> Unit)? = null): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         // ⚠ decodeStream 在 inJustDecodeBounds 下"正常"返回 null——不能用
         //   openInputStream()?.use{...} ?: throw 的写法，成功路径也会触发 throw
@@ -645,7 +730,12 @@ class EngineRepository(private val context: Context) {
         }
         // 竖拍照片的摆正放在缩放之后（省内存、不干扰采样逻辑）——
         // BitmapFactory 不读 EXIF orientation，不修就会把竖拍图强制横置
-        return applyExifOrientation(uri, sized)
+        val landscape = sized.width >= sized.height
+        val oriented = applyExifOrientation(uri, sized)
+        if ((oriented.width >= oriented.height) == landscape)
+            onSourceSize?.invoke(bounds.outWidth, bounds.outHeight)
+        else onSourceSize?.invoke(bounds.outHeight, bounds.outWidth)
+        return oriented
     }
 
     /**

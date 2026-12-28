@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.colortrace.poc.TestIO
 import org.json.JSONArray
 import org.json.JSONObject
+import com.colortrace.poc.ui.withNp3Value
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -23,6 +24,30 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class Np3CodecTest {
+    @Test fun unversionedJsonKeepsNamedZonesAcrossEditsAndReloads() {
+        val current = Np3Recipe("zones", colorGrading = Np3ColorGrading(
+            shadows = Np3ColorGradingValues(210, 30)))
+        val json = Np3Codec.toJson(current)
+        assertEquals(current, Np3Codec.fromJson(json))
+        json.remove("gradingVersion")
+        val legacy = Np3Codec.fromJson(json)
+        assertEquals(current.copy(gradingVersion = 1), legacy)
+        val edited = legacy.withNp3Value("grading.shadows.chroma", 20f)
+        assertEquals(1, edited.gradingVersion)
+        assertEquals(edited, Np3Codec.fromJson(Np3Codec.toJson(edited)))
+    }
+
+    @Test fun invalidJsonCurveFailsBeforeRendering() {
+        val raw = JSONArray()
+        val recipe = JSONObject().put("toneCurve", JSONObject()
+            .put("raw", raw).put("points", JSONArray()))
+        assertThrows(IllegalArgumentException::class.java) { Np3Codec.fromJson(recipe) }
+        repeat(257) { raw.put(it) }
+        assertEquals(257, Np3Codec.fromJson(recipe).toneCurve!!.raw.size)
+        raw.put(0, -1)
+        assertThrows(IllegalArgumentException::class.java) { Np3Codec.fromJson(recipe) }
+    }
+
 
     private val samples = listOf(
         "vanilla.NP3", "comment-a.NP3", "comment-ab.NP3", "comment-abcde.NP3",

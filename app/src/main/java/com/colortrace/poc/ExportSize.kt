@@ -23,6 +23,17 @@ enum class ExportSize(val shortSide: Int, val label: String) {
     /** 预压缩：短边 1920（长边按比例），发朋友圈用。 */
     SOCIAL(1920, "预压缩 · 短边 1920");
 
+    internal fun dimensions(width: Int, height: Int): Pair<Int, Int> {
+        val short = minOf(width, height)
+        val long = maxOf(width, height)
+        val limited = if (shortSide in 1 until short) shortSide else short
+        val target = ((limited.toLong() * long + short / 2) / short).toInt()
+        val scale = minOf(1.0, kotlin.math.sqrt(TiledPipeline.MAX_PIXELS.toDouble() / (limited.toLong() * target)))
+        val a = (limited * scale).toInt().coerceAtLeast(1)
+        val b = (target * scale).toInt().coerceAtLeast(1)
+        return if (width >= height) b to a else a to b
+    }
+
     companion object {
         /**
          * 快照/参数里的口径：0 = 原始，其余 = 该短边像素。

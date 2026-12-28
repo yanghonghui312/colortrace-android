@@ -29,9 +29,10 @@ object Np3Codec {
     private const val OFF_BLACK_LEVEL = 0x138
     private const val OFF_SATURATION = 0x142
     private const val OFF_BLENDER_RED = 0x14C
-    private const val OFF_GRADING_HIGHLIGHTS = 0x170
+    // NX Studio 单区显影验证。与基础影调的高光、阴影偏移无关。
+    private const val OFF_GRADING_SHADOWS = 0x170
     private const val OFF_GRADING_MIDTONE = 0x174
-    private const val OFF_GRADING_SHADOWS = 0x178
+    private const val OFF_GRADING_HIGHLIGHTS = 0x178
     private const val OFF_GRADING_BLENDING = 0x180
     private const val OFF_GRADING_BALANCE = 0x182
     private const val OFF_COMMENT_FLAG_A = 0x185
@@ -57,6 +58,7 @@ object Np3Codec {
     fun toJson(r: Np3Recipe): org.json.JSONObject {
         val o = org.json.JSONObject()
         o.put("name", r.name)
+        o.put("gradingVersion", r.gradingVersion)
         if (r.comment != null) o.put("comment", r.comment)
         o.put("sharpning", r.sharpning)
         o.put("midRangeSharpning", r.midRangeSharpning)
@@ -111,16 +113,24 @@ object Np3Codec {
         val curve = o.optJSONObject("toneCurve")?.let { c ->
             val raw = c.getJSONArray("raw")
             val pts = c.getJSONArray("points")
+            require(raw.length() == RAW_LEN && pts.length() <= MAX_POINTS) {
+                "NP3 曲线须有 257 个采样值且控制点不超过 20 个"
+            }
             Np3ToneCurve(
-                raw = IntArray(raw.length()) { raw.getInt(it) },
+                raw = IntArray(RAW_LEN) { i ->
+                    raw.getInt(i).also { require(it in 0..32767) { "NP3 曲线采样值越界" } }
+                },
                 points = List(pts.length()) {
                     val p = pts.getJSONObject(it)
-                    Np3ToneCurvePoint(p.getInt("x"), p.getInt("y"))
+                    Np3ToneCurvePoint(p.getInt("x"), p.getInt("y")).also {
+                        require(it.x in 0..255 && it.y in 0..255) { "NP3 曲线控制点越界" }
+                    }
                 },
             )
         }
         return Np3Recipe(
             name = o.optString("name", "NP3"),
+            gradingVersion = o.optInt("gradingVersion", 1),
             comment = if (o.isNull("comment") || o.optString("comment").isEmpty()) null
                       else o.getString("comment"),
             sharpning = o.optDouble("sharpning", 2.0),
@@ -239,6 +249,7 @@ object Np3Codec {
             ((buf[o].toInt() and 0xFF) shl 8) or (buf[o + 1].toInt() and 0xFF)
         }
         val count = buf[OFF_TONE_CURVE_POINTS + delta].toInt() and 0xFF
+        require(count <= MAX_POINTS) { "NP3 曲线控制点过多" }
         val points = buildList {
             for (i in 0 until count) {
                 val o = OFF_TONE_CURVE_POINTS + delta + 1 + i * 2
@@ -268,9 +279,9 @@ object Np3Codec {
         }
         if (buf.size < COMMENT_PAYLOAD_OFF + CHUNK_TYPE_LEN) return null
         val payloadLength = readU32BE(buf, COMMENT_LEN_OFF)
-        if (payloadLength == 0 || payloadLength % 2 != 0) return null
+        if (payloadLength <= 0 || payloadLength % 2 != 0 ||
+            payloadLength > buf.size - COMMENT_PAYLOAD_OFF - CHUNK_TYPE_LEN) return null
         val payloadEnd = COMMENT_PAYLOAD_OFF + payloadLength
-        if (payloadEnd + CHUNK_TYPE_LEN > buf.size) return null
         val payload = buf.copyOfRange(COMMENT_PAYLOAD_OFF, payloadEnd)
         val terminator = payload.indexOf(0.toByte())
         if (terminator < 0) return null
@@ -284,7 +295,7 @@ object Np3Codec {
         if (chunk != null) {
             if (chunk.nextChunkType != CHUNK_TYPE_TONE_CURVE) return null
             val start = COMMENT_PAYLOAD_OFF + chunk.payloadLength + CHUNK_TYPE_LEN
-            return if (buf.size >= start + CURVE_EXT_LEN) start else null
+            return if (start <= buf.size - CURVE_EXT_LEN) start else null
         }
         if (buf.size < BASE_LEN + CURVE_EXT_LEN) return null
         return if (buf[OFF_TONE_CURVE_FLAG].toInt() == 0x02) BASE_LEN else null
@@ -298,7 +309,7 @@ object Np3Codec {
     }
 
     private fun readU32BE(buf: ByteArray, off: Int): Int {
-        // 长度字段恒为小值，直接按无符号读（不会溢出成负数的问题场景）
+        // 作为长度使用时由调用方检查正值和剩余空间。
         return ((buf[off].toInt() and 0xFF) shl 24) or
                ((buf[off + 1].toInt() and 0xFF) shl 16) or
                ((buf[off + 2].toInt() and 0xFF) shl 8) or

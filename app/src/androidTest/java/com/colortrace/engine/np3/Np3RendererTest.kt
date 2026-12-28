@@ -1,7 +1,11 @@
 package com.colortrace.engine.np3
 
+import org.junit.Assert.assertEquals
+
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.colortrace.engine.StyleOps
+import com.colortrace.engine.NativeKernels
 import com.colortrace.poc.TestIO
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
@@ -341,7 +345,7 @@ class Np3RendererTest {
 
     // ---- ⑬⑭ lab 阶段 native 单趟内核（2026-10-11 性能轮正解）----
 
-    /** 混色器+分级的 kitchen-sink 配方：极坐标族 / chroma-only 族 / brightness-only
+    /** 混色器+分级的 kitchen-sink 配方：色相调整族 / chroma-only 族 / brightness-only
      *  族 + 三分级区（含互斥替换不了的组合）+ blending/balance 非默认。 */
     private fun labKitchenSink(): Np3Recipe = Np3Recipe(
         name = "labkn",
@@ -358,9 +362,43 @@ class Np3RendererTest {
     )
 
     @Test
-    fun labNativeKernelMatchesMatChain() {
-        // 对拍口径 = u8 ≤1/255（浮点路径不同无法逐位：atan2f/cosf vs OpenCV
-        // fastAtan2/polarToCart；详见 kernels.cpp np3LabCore 语义锚注释）。
+    fun parallelLabMatchesOriginalBandsIncludingOddStrideAndTail() {
+        val recipe = labKitchenSink()
+        val params = StyleOps.buildStyleParams(recipe.copy(colorGrading = recipe.colorGrading.copy(
+            midTone = Np3ColorGradingValues(210, 85))))!!
+        val original = gradBitmap(1207, 527)
+        val parallel = original.clone()
+        val a = original.colRange(2, 1205)
+        val b = parallel.colRange(2, 1205)
+        try {
+            Np3Renderer.applyLabBands(a, params, workers = 1)
+            Np3Renderer.applyLabBands(b, params, workers = 4)
+            assertEquals(0.0, Core.norm(original, parallel, Core.NORM_INF), 0.0)
+        } finally {
+            a.release(); b.release(); original.release(); parallel.release()
+        }
+    }
+
+    @Test
+    fun nativeGradeTintsNeutralAfterRecipeRoundTrip() {
+        val r = Np3Recipe("grade", colorGrading = Np3ColorGrading(
+            midTone = Np3ColorGradingValues(hue = 240, chroma = 50)))
+        val loaded = Np3Codec.parse(Np3Codec.write(r))
+        val p = StyleOps.buildStyleParams(loaded)!!
+        val lab = Mat(1, 1, CvType.CV_32FC3, Scalar(50.0, 0.0, 0.0))
+        try {
+            assertTrue(NativeKernels.np3LabMat(lab.dataAddr(), 1, p))
+            assertTrue(lab.get(0, 0)[2] < -8.0)
+            val expected = com.colortrace.engine.applyStyleSegment(50f, 0f, 0f, p)
+            assertEquals(expected.first.toDouble(), lab.get(0, 0)[0], 0.001)
+            assertTrue(!NativeKernels.np3LabMat(lab.dataAddr(), 1, p.copyOf(13)))
+        } finally {
+            lab.release()
+        }
+    }
+
+    @Test
+    fun labNativeKernelMatchesKotlinBands() {
         // 1200×520 = 624K 像素 ⇒ parallelFor 多块多线程，覆盖并行路径。
         val r = labKitchenSink()
         assertTrue(Np3Renderer.active(r))
@@ -372,7 +410,7 @@ class Np3RendererTest {
             com.colortrace.engine.NativeKernels.useNative = true
             Np3Renderer.apply(native, r)
             com.colortrace.engine.NativeKernels.useNative = false
-            Np3Renderer.apply(ref, r)               // Mat 链基准
+            Np3Renderer.apply(ref, r)               // Kotlin 分块基准
         } finally {
             com.colortrace.engine.NativeKernels.useNative = saved
         }
@@ -385,7 +423,7 @@ class Np3RendererTest {
             val d = kotlin.math.abs(u1 - u2)
             if (d > dmax) dmax = d
         }
-        assertTrue("native lab 内核应对拍 Mat 链 u8 ≤1/255（maxΔ=$dmax）", dmax <= 1)
+        assertTrue("native lab 内核应对拍 Kotlin 分块 u8 ≤1/255（maxΔ=$dmax）", dmax <= 1)
         native.release(); ref.release()
     }
 

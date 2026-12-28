@@ -54,8 +54,10 @@ inline float screenF(float a, float b) {
 
 // ---- 端内确定性 RNG（splitmix64 + Box-Muller；**不**追求与 numpy 逐位——
 // 用户拍板颗粒两端各自随机、算法同构即可；端内同参可复现由确定性序列保证）----
+constexpr std::uint64_t kSeedStep = 0x9E3779B97F4A7C15ull;
+constexpr std::size_t kNoiseChunk = 32768;
 inline std::uint64_t splitmix64(std::uint64_t& s) {
-    s += 0x9E3779B97F4A7C15ull;
+    s += kSeedStep;
     std::uint64_t z = s;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
@@ -191,15 +193,22 @@ void filmGrainBandCore(const float* rgb, const float* noise, float* out,
 void grainBandsCore(std::uint64_t seed, std::size_t bands,
                     std::size_t rowsPerBand, std::size_t w, std::size_t h,
                     float fine, float* noise) {
-    ct::parallelFor(bands, 1, [&](std::size_t b, std::size_t e) {
-        std::vector<float> strip;
-        for (std::size_t bi = b; bi < e; ++bi) {
-            const std::size_t off = bi * rowsPerBand;
-            const std::size_t rows = std::min(rowsPerBand, h - off);
-            const std::size_t n = rows * w;
-            strip.resize(n);
-            grainNormalCore(seed + bi, n, strip.data());
-            float* dst = noise + off * w;
+    // 保留原来每段的种子。Box-Muller 每对样本消耗两次状态更新，
+    // 因而可以从任意偶数偏移直接生成，不再为每个线程分配整段噪声。
+    if (!rowsPerBand || !w || !h) return;
+    const auto chunks = (std::min(rowsPerBand, h) * w + kNoiseChunk - 1) / kNoiseChunk;
+    bands = std::min(bands, (h - 1) / rowsPerBand + 1);
+    ct::parallelFor(bands * chunks, 1, [&](std::size_t b, std::size_t e) {
+        for (std::size_t job = b; job < e; ++job) {
+            const auto bi = job / chunks;
+            const auto off = bi * rowsPerBand;
+            const auto start = job % chunks * kNoiseChunk;
+            const auto count = std::min(rowsPerBand, h - off) * w;
+            if (start >= count) continue;
+            const auto n = std::min(kNoiseChunk, count - start);
+            std::vector<float> strip(n);
+            grainNormalCore(seed + bi + kSeedStep * start, n, strip.data());
+            float* dst = noise + off * w + start;
             for (std::size_t q = 0; q < n; ++q) dst[q] += fine * strip[q];
         }
     });
@@ -423,9 +432,10 @@ JNIEXPORT void JNICALL
 Java_com_colortrace_engine_NativeKernels_filmGrainBaseMat(
         JNIEnv* /*env*/, jobject /*this*/, jlong seed, jlong baseAddr, jint n) {
     if (baseAddr == 0L || n <= 0) return;
-    grainNormalCore(static_cast<std::uint64_t>(seed),
-                    static_cast<std::size_t>(n),
-                    reinterpret_cast<float*>(baseAddr));
+    auto* base = reinterpret_cast<float*>(baseAddr);
+    ct::parallelFor(n, kNoiseChunk, [&](std::size_t b, std::size_t e) {
+        grainNormalCore(static_cast<std::uint64_t>(seed) + kSeedStep * b, e - b, base + b);
+    });
 }
 
 JNIEXPORT void JNICALL

@@ -2,11 +2,13 @@ package com.colortrace.engine.np3
 
 import com.colortrace.DebugLog
 import org.opencv.core.Core
-import org.opencv.core.CvType
+import com.colortrace.engine.StyleOps
+import com.colortrace.engine.applyStyleSegment
 import org.opencv.core.Mat
 import org.opencv.core.Scalar
-import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
+import com.colortrace.engine.BandWorkers
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * NP3 配方渲染器（M12b）：把 [Np3Recipe] 应用到 f32 RGB [0,1] 全图 Mat
@@ -21,50 +23,22 @@ import org.opencv.imgproc.Imgproc
  *     同一套数学）。
  *  ③ 清晰度：大半径 USM on Y（σ=6）。
  *  ④ 锐化 / 中间调锐化：小半径（σ=1）/ 中半径（σ=3）USM on Y；负值=柔化。
- *  ⑤ 色彩混合器：LAB a/b 平面 8 色相族线性角度权重（±60°），hue 旋转 +
- *     chroma 缩放 + L 偏移（全向量化，零逐像素 Kotlin 循环）。
- *  ⑥ 色彩分级：L 三区（暗/中/高，阈值 33/66 + blending 宽度 + balance 偏移）
- *     分区 hue 旋转/chroma/L 调整。
- *
- * **近似声明**（无尼康官方规范，风格重演而非直出复刻——期望管理同调研 §0）：
- * 曲线 Y 用 Rec.601（OpenCV YCrCb 内建）；清晰度/锐化半径为固定像素（不随
- * 分辨率缩放）；混合器色相中心与权重衰减、分级阈值均为工程近似。
+ *  ⑤ 混色器：Lab 色相邻域按相邻锚点插值，低色度衰减。
+ *  ⑥ 分级：新文件采用 NX 合成色卡近似，保留旧 JSON 的分级响应。
  */
 object Np3Renderer {
 
-    /** 混合器 8 色相族中心（LAB a/b 平面角度，度；a+=红/b+=黄 的 OpenCV Lab）。 */
-    private val BLENDER_HUES = linkedMapOf(
-        "red" to 0.0, "orange" to 30.0, "yellow" to 60.0, "green" to 120.0,
-        "cyan" to 180.0, "blue" to 240.0, "purple" to 285.0, "magenta" to 330.0,
-    )
-
-    private const val CLARITY_SIGMA = 6.0
-    private const val SHARPEN_SIGMA = 1.0
-    private const val MID_SHARPEN_SIGMA = 3.0
-    private const val CLARITY_GAIN = 0.08      // NP3 ±5 → USM 增益 ±0.40
-    private const val SHARPEN_GAIN = 0.15      // NP3 -3~9 → 增益 -0.45~1.35
-    private const val BLENDER_HUE_DEG = 10.0   // ±100 → ±10° 色相旋转
-    private const val BLENDER_CHROMA = 0.40    // ±100 → a/b 幅度 ±40%
-    private const val BLENDER_BRIGHT_L = 10.0  // ±100 → L ±10（0~100 制）
-    private const val GRADING_HUE_DEG = 12.0
-    private const val GRADING_CHROMA = 0.30
-    private const val GRADING_BRIGHT_L = 12.0
-
     /** 配方是否非默认（任一参数动过）——决定渲染阶段是否跳过。 */
-    fun active(r: Np3Recipe): Boolean {
+    fun active(r: Np3Recipe): Boolean =
+        hasPreLabStages(r) || StyleOps.buildStyleParams(r) != null
+
+    internal fun labOnlyParams(r: Np3Recipe): FloatArray? =
+        if (hasPreLabStages(r)) null else StyleOps.buildStyleParams(r)
+
+    private fun hasPreLabStages(r: Np3Recipe): Boolean {
         if (r.sharpning != 2.0 || r.midRangeSharpning != 1.0 || r.clarity != 0.5) return true
         if (r.contrast != 0 || r.highlights != 0 || r.shadows != 0 ||
             r.whiteLevel != 0 || r.blackLevel != 0 || r.saturation != 0) return true
-        if (r.colorGrading.blending != 50 || r.colorGrading.balance != 0) return true
-        for (v in listOf(r.colorGrading.highlights, r.colorGrading.midTone,
-                         r.colorGrading.shadows)) {
-            if (v.hue != 0 || v.chroma != 0 || v.brightness != 0) return true
-        }
-        for (v in listOf(r.colorBlender.red, r.colorBlender.orange, r.colorBlender.yellow,
-                         r.colorBlender.green, r.colorBlender.cyan, r.colorBlender.blue,
-                         r.colorBlender.purple, r.colorBlender.magenta)) {
-            if (v.hue != 0 || v.chroma != 0 || v.brightness != 0) return true
-        }
         val c = r.toneCurve ?: return false
         for (i in 0..256) {
             if (kotlin.math.abs(c.raw[i] - identityRaw(i)) > 1) return true
@@ -102,71 +76,31 @@ object Np3Renderer {
             lapT = now
         }
         val pre = if (strength < 1f || map != null) mat.clone() else null
+        try {
+            curveStage(mat, recipe)
+            lap("curve")
+            toneStage(mat, recipe)
+            lap("tone")
 
-        curveStage(mat, recipe)
-        lap("curve")
-        toneStage(mat, recipe)
-        lap("tone")
+            // 清晰度/锐化三级 USM 合并（2026-10-11 性能轮）：共享一次 YCrCb 往返
+            // （原实现每级独立 RGB→YCrCb→改 Y→RGB，三级最多 3 套全图转换）。
+            // 串行依赖保持原序（每级 blur 作用在前级更新后的 Y 上）；合并消掉的
+            // 只是级间 YCrCb↔RGB 往返的 f32 噪声（≪ u8 量化步），u8 产物一致。
+            StyleOps.usmY(mat, StyleOps.usmsFromSharpen(
+                recipe.sharpning.toFloat(), recipe.midRangeSharpning.toFloat(), recipe.clarity.toFloat()))
+            lap("usm")
 
-        // 清晰度/锐化三级 USM 合并（2026-10-11 性能轮）：共享一次 YCrCb 往返
-        // （原实现每级独立 RGB→YCrCb→改 Y→RGB，三级最多 3 套全图转换）。
-        // 串行依赖保持原序（每级 blur 作用在前级更新后的 Y 上）；合并消掉的
-        // 只是级间 YCrCb↔RGB 往返的 f32 噪声（≪ u8 量化步），u8 产物一致。
-        val usms = buildList {
-            if (recipe.clarity != 0.5)
-                add(CLARITY_SIGMA to ((recipe.clarity - 0.5) * 2.0 * CLARITY_GAIN))
-            if (recipe.sharpning != 2.0)
-                add(SHARPEN_SIGMA to ((recipe.sharpning - 2.0) * SHARPEN_GAIN))
-            if (recipe.midRangeSharpning != 1.0)
-                add(MID_SHARPEN_SIGMA to ((recipe.midRangeSharpning - 1.0) *
-                        SHARPEN_GAIN * 0.6))
-        }
-        usmY(mat, usms)
-        lap("usm")
+            StyleOps.buildStyleParams(recipe)?.let { applyLabBands(mat, it) }
+            lap("lab")
 
-        // 混色器与分级共享一次 Lab 往返（两者各自 RGB2Lab/Lab2RGB 也是
-        // 两套全图转换；合并后 Lab 输入少了级间往返噪声，u8 产物一致）
-        val blenderOn = blenderActive(recipe.colorBlender)
-        val gradingOn = gradingActive(recipe.colorGrading)
-        if (blenderOn || gradingOn) {
-            val lab = Mat()
-            try {
-                Imgproc.cvtColor(mat, lab, Imgproc.COLOR_RGB2Lab)
-                val ch = ArrayList<Mat>(3)
-                Core.split(lab, ch)
-                // lab 阶段单趟 native 内核（2026-10-11 性能轮正解）：混色器+分级
-                // 的全部 Mat 链合成一趟逐像素循环 + 多线程（20MP 真机 lab
-                // 5.5~6.6s → 预期 <1s）。L/a/b 指针直传零 Java 拷贝；失败/关闭
-                // 回退 Mat 链（= 对拍基准，useNative=false 时测试走这条）
-                var nativeOk = false
-                if (com.colortrace.engine.NativeKernels.useNative) {
-                    val prm = buildLabKernelParams(recipe, blenderOn, gradingOn)
-                    nativeOk = com.colortrace.engine.NativeKernels.np3LabApply(
-                        ch[0].dataAddr(), ch[1].dataAddr(), ch[2].dataAddr(),
-                        mat.cols(), mat.rows(), prm)
-                    if (!nativeOk)
-                        DebugLog.e("np3| lab native 内核失败→本次回退 Mat 链")
-                }
-                if (!nativeOk) {
-                    if (blenderOn) blenderStageOn(ch, recipe.colorBlender)
-                    if (gradingOn) gradingStageOn(ch, recipe.colorGrading)
-                }
-                Core.merge(ch, lab)
-                Imgproc.cvtColor(lab, mat, Imgproc.COLOR_Lab2RGB)
-                for (m in ch) m.release()
-            } finally {
-                lab.release()
+            if (map != null) {
+                blendWithKeepMap(mat, pre!!, map, strength, keepGain)
+            } else if (pre != null) {
+                val s = strength.coerceIn(0f, 1f)
+                Core.addWeighted(pre, 1.0 - s, mat, s.toDouble(), 0.0, mat)
             }
-        }
-        lap("lab")
-
-        if (map != null) {
-            blendWithKeepMap(mat, pre!!, map, strength, keepGain)
+        } finally {
             pre?.release()
-        } else if (pre != null) {
-            val s = strength.coerceIn(0f, 1f)
-            Core.addWeighted(pre, 1.0 - s, mat, s.toDouble(), 0.0, mat)
-            pre.release()
         }
         DebugLog.i("np3| render total ${lapAll.ms()}ms strength=$strength" +
                 (if (map != null) " keepGain=${keepGain.coerceIn(0f, 1f)}" else ""))
@@ -180,7 +114,7 @@ object Np3Renderer {
      * 额外内存只有进入本函数前已存在的 `pre` 克隆（native 侧）。
      * keepMap 尺寸不匹配直接抛（迁移期生成，恒为全分辨率，错配 = 接线 bug）。
      */
-    private fun blendWithKeepMap(mat: Mat, pre: Mat, keepMap: Mat,
+    internal fun blendWithKeepMap(mat: Mat, pre: Mat, keepMap: Mat,
                                  strength: Float, keepGain: Float) {
         require(keepMap.size() == mat.size()) {
             "keepMap 尺寸不匹配: ${keepMap.size()} vs ${mat.size()}" }
@@ -195,7 +129,6 @@ object Np3Renderer {
                 mat.dataAddr(), pre.dataAddr(), keepMap.dataAddr(),
                 w * h, strength, keepGain)
         ) {
-            DebugLog.i("keepmap| native blend")
             return
         }
         val bandPixels = 1 shl 19                       // 与 toneStage 同量级（≈6MB f32）
@@ -224,6 +157,7 @@ object Np3Renderer {
             Core.add(preRow, d, d)
             d.copyTo(matRow)
             d.release(); a3.release(); a1.release()
+            matRow.release(); preRow.release(); mapRow.release()
             y += rh
         }
     }
@@ -290,286 +224,54 @@ object Np3Renderer {
         }
     }
 
-    // ---- ③④ 清晰度 / 锐化（USM on Y，多级共享一次 YCrCb 往返） ----
-
-    /** 依次对 Y 施加多级 USM（M14c 委托公共内核 [StyleOps.usmY]）。 */
-    private fun usmY(mat: Mat, usms: List<Pair<Double, Double>>) {
-        com.colortrace.engine.StyleOps.usmY(mat, usms)
+    // 独立条带一趟完成 RGB→Lab、分级、Lab→RGB。每条不超过 JNI 的单线程粒度，
+    // 同时避免各条嵌套启动 OpenCV 的大图并行。原样保留单线程及非原生路径。
+    internal fun applyLabBands(mat: Mat, prm: FloatArray, workers: Int = BandWorkers.lanes) {
+        val width = mat.cols()
+        val height = mat.rows()
+        val parallel = workers > 1 && BandWorkers.lanes > 1 && width <= 16384 && height > 1 &&
+            mat.total() >= 262144L && com.colortrace.engine.NativeKernels.useNative
+        val rows = maxOf(1, (if (parallel) 16384 else 524288) / width)
+        val next = AtomicInteger()
+        if (!parallel) return runBands(mat, prm, rows, next)
+        BandWorkers.run(workers) { runBands(mat, prm, rows, next) }
     }
 
-    // ---- ⑤ 色彩混合器（LAB a/b 色相族；在共享的 Lab 通道上就地改写） ----
-
-    private fun blenderActive(b: Np3ColorBlender): Boolean =
-        BLENDER_HUES.keys.any { k ->
-            val v = blenderValues(b, k)
-            v.hue != 0 || v.chroma != 0 || v.brightness != 0
-        }
-
-    /** 在已 split 的 Lab 通道（ch[0]=L, ch[1]=a, ch[2]=b）上就地应用混色器。 */
-    private fun blenderStageOn(ch: ArrayList<Mat>, b: Np3ColorBlender) {
-        val l = ch[0]; val a = ch[1]; val bb = ch[2]
-        val phase = Mat()
+    private fun runBands(mat: Mat, prm: FloatArray, rows: Int, next: AtomicInteger) {
+        val height = mat.rows()
+        val lab = Mat()
         try {
-            Core.phase(a, bb, phase)                         // 全图色相角 0..2π
-            for ((center, v, key) in BLENDER_HUES.entries.mapNotNull { (k, c) ->
-                val v = blenderValues(b, k)
-                if (v.hue != 0 || v.chroma != 0 || v.brightness != 0)
-                    Triple(c, v, k) else null
-            }) {
-                val w = familyWeight(phase, center)          // 0..1 角度权重
-                // 色相旋转与幅度缩放同为极坐标操作——同时动时合并为一趟
-                // polarToCart（amp×scale、ang+w·Δ；2026-10-11 性能轮：分设
-                // 两支共 ~8 趟全图运算 → 合并 5 趟）
-                if (v.hue != 0 && v.chroma != 0) {
-                    val k = 1.0 + BLENDER_CHROMA * v.chroma / 100.0
-                    val scale = Mat()
-                    Core.multiply(w, Scalar(k - 1.0), scale)
-                    Core.add(scale, Scalar(1.0), scale)      // 1 + w*(k-1)
-                    val amp = Mat()
-                    Core.magnitude(a, bb, amp)
-                    Core.multiply(amp, scale, amp)
-                    val dRad = Mat()
-                    Core.multiply(w, Scalar(Math.PI / 180.0 * BLENDER_HUE_DEG *
-                            v.hue / 100.0), dRad)
-                    val ang2 = Mat()
-                    Core.add(phase, dRad, ang2)
-                    val aN = Mat(); val bN = Mat()
-                    Core.polarToCart(amp, ang2, aN, bN)
-                    aN.copyTo(a); bN.copyTo(bb)
-                    scale.release(); amp.release(); dRad.release(); ang2.release()
-                    aN.release(); bN.release()
-                } else if (v.hue != 0) {
-                    // 色相旋转：极坐标相位 +Δ（Δ = w * hueK），polarToCart 还原
-                    val dRad = Mat()
-                    Core.multiply(w, Scalar(Math.PI / 180.0 * BLENDER_HUE_DEG *
-                            v.hue / 100.0), dRad)
-                    val ang2 = Mat()
-                    Core.add(phase, dRad, ang2)
-                    val amp = Mat()
-                    Core.magnitude(a, bb, amp)
-                    val aN = Mat(); val bN = Mat()
-                    Core.polarToCart(amp, ang2, aN, bN)
-                    aN.copyTo(a); bN.copyTo(bb)
-                    dRad.release(); ang2.release(); amp.release()
-                    aN.release(); bN.release()
-                } else if (v.chroma != 0) {
-                    // 幅度缩放：amp' = amp * (1 + w*k)；a/b 同比放大
-                    val k = 1.0 + BLENDER_CHROMA * v.chroma / 100.0
-                    val scale = Mat()
-                    Core.multiply(w, Scalar(k - 1.0), scale)
-                    Core.add(scale, Scalar(1.0), scale)      // 1 + w*(k-1)
-                    val aS = Mat(); val bS = Mat()
-                    Core.multiply(a, scale, aS); Core.multiply(bb, scale, bS)
-                    aS.copyTo(a); bS.copyTo(bb)
-                    aS.release(); bS.release(); scale.release()
+            while (true) {
+                val y = next.getAndAdd(rows)
+                if (y >= height) break
+                val band = mat.rowRange(y, minOf(y + rows, height))
+                try {
+                    gradeBand(band, lab, prm)
+                } finally {
+                    band.release()
                 }
-                if (v.brightness != 0) {
-                    val dL = Mat()
-                    Core.multiply(w, Scalar(BLENDER_BRIGHT_L * v.brightness / 100.0), dL)
-                    Core.add(l, dL, l)
-                    dL.release()
-                }
-                w.release()
-                DebugLog.i("np3| blender $key applied")
             }
         } finally {
-            phase.release()
+            lab.release()
         }
     }
 
-    private fun blenderValues(b: Np3ColorBlender, key: String): Np3ColorBlenderValues =
-        when (key) {
-            "red" -> b.red; "orange" -> b.orange; "yellow" -> b.yellow
-            "green" -> b.green; "cyan" -> b.cyan; "blue" -> b.blue
-            "purple" -> b.purple; else -> b.magenta
-        }
-
-    /**
-     * lab 阶段单趟内核（[com.colortrace.engine.NativeKernels.np3LabApply]）的
-     * 参数打包：`[famCount, (centerRad, hueRadPerW, chromaK1PerW, dLPerW,
-     * polarFlag)×famCount, blending, balance, (hueRadPerW, chromaK1PerW,
-     * dLPerW, polarFlag)×3]`。族顺序 = [BLENDER_HUES] 声明序（Mat 链同序），
-     * **只收非全零族**（Mat 链同跳过）；polarFlag = hue≠0（hue 分支一律极坐标
-     * 重写，含 w=0 的角重置语义——见 kernels.cpp np3LabCore 注释）；
-     * 区序 = shadows/midTone/highlights（含全零区——内核里系数全 0 = 精确空操作）。
-     */
-    internal fun buildLabKernelParams(r: Np3Recipe, blenderOn: Boolean,
-                                      gradingOn: Boolean): FloatArray {
-        val famList = ArrayList<FloatArray>(BLENDER_HUES.size)
-        if (blenderOn) {
-            for ((name, centerDeg) in BLENDER_HUES) {
-                val v = blenderValues(r.colorBlender, name)
-                if (v.hue == 0 && v.chroma == 0 && v.brightness == 0) continue
-                famList.add(floatArrayOf(
-                    (centerDeg * Math.PI / 180.0).toFloat(),
-                    (Math.PI / 180.0 * BLENDER_HUE_DEG * v.hue / 100.0).toFloat(),
-                    (BLENDER_CHROMA * v.chroma / 100.0).toFloat(),
-                    (BLENDER_BRIGHT_L * v.brightness / 100.0).toFloat(),
-                    if (v.hue != 0) 1f else 0f))
+    internal fun gradeBand(band: Mat, lab: Mat, prm: FloatArray) {
+        Imgproc.cvtColor(band, lab, Imgproc.COLOR_RGB2Lab)
+        val n = band.rows() * band.cols()
+        val native = com.colortrace.engine.NativeKernels.useNative && lab.isContinuous
+        if (!native || !com.colortrace.engine.NativeKernels.np3LabMat(lab.dataAddr(), n, prm)) {
+            if (native) Imgproc.cvtColor(band, lab, Imgproc.COLOR_RGB2Lab)
+            val pixels = FloatArray(n * 3)
+            lab.get(0, 0, pixels)
+            for (i in pixels.indices step 3) {
+                val (l, a, b) = applyStyleSegment(pixels[i], pixels[i + 1], pixels[i + 2], prm)
+                pixels[i] = l
+                pixels[i + 1] = a
+                pixels[i + 2] = b
             }
+            lab.put(0, 0, pixels)
         }
-        val prm = FloatArray(1 + famList.size * 5 + 2 + 3 * 4)
-        prm[0] = famList.size.toFloat()
-        var i = 1
-        for (f in famList) {
-            System.arraycopy(f, 0, prm, i, 5)
-            i += 5
-        }
-        prm[i++] = r.colorGrading.blending.toFloat()
-        prm[i++] = r.colorGrading.balance.toFloat()
-        val zones = listOf(r.colorGrading.shadows, r.colorGrading.midTone,
-                           r.colorGrading.highlights)
-        for (v in zones) {
-            prm[i++] = (Math.PI / 180.0 * GRADING_HUE_DEG * v.hue / 100.0).toFloat()
-            prm[i++] = (GRADING_CHROMA * v.chroma / 100.0).toFloat()
-            prm[i++] = (GRADING_BRIGHT_L * v.brightness / 100.0).toFloat()
-            prm[i++] = if (v.hue != 0) 1f else 0f
-        }
-        return prm
-    }
-
-    /** 角度族权重：环形距离 ≤60° 线性衰减到 0。
-     *  环形距离闭式：ring = π − |π − |d||（|d|≤π 取 |d|，>π 取 2π−|d|，同式）——
-     *  absdiff 两趟替代 subtract/neg/max 六趟（2026-10-11 性能轮：lab 阶段
-     *  7-8.5s/20MP 为导出大头，逐族逐趟全图 Mat 运算都在省）。
-     *  避免 setTo(Mat,mask)（OpenCV Java 的 setTo value 只收 Scalar 型 Mat，
-     *  传全尺寸 Mat 直接 CvException，2026-10-10 真机实测）。 */
-    private fun familyWeight(phase: Mat, centerDeg: Double): Mat {
-        val center = centerDeg * Math.PI / 180.0
-        val absD = Mat()
-        Core.absdiff(phase, Scalar(center), absD)            // |d| ∈ [0, 2π)
-        val t = Mat()
-        Core.absdiff(absD, Scalar(Math.PI), t)               // |π − |d||
-        val ring = Mat()
-        val pi = Mat(absD.size(), absD.type(), Scalar(Math.PI))
-        Core.subtract(pi, t, ring)                           // π − |π − |d|| ∈ [0, π]
-        val span = Math.PI / 3.0                             // ±60°
-        val w = Mat()
-        Core.multiply(ring, Scalar(-1.0 / span), w)
-        Core.add(w, Scalar(1.0), w)                          // 1 − ring/span
-        val one = Mat(w.size(), w.type(), Scalar(1.0))
-        val zero = Mat(w.size(), w.type(), Scalar(0.0))
-        Core.min(w, one, w)
-        Core.max(w, zero, w)                                 // 0..1
-        absD.release(); t.release(); pi.release(); ring.release()
-        one.release(); zero.release()
-        return w
-    }
-
-    // ---- ⑥ 色彩分级（L 三区；在共享的 Lab 通道上就地改写） ----
-
-    private fun gradingActive(g: Np3ColorGrading): Boolean =
-        // 只看三区（blending/balance 仅调制区权重——三区全 0 时原实现 zones
-        // 为空直接返回，blending/balance 单独动本就无效果，不白跑 Lab 往返）
-        listOf(g.shadows, g.midTone, g.highlights).any {
-            it.hue != 0 || it.chroma != 0 || it.brightness != 0
-        }
-
-    /** 在已 split 的 Lab 通道（ch[0]=L, ch[1]=a, ch[2]=b）上就地应用分级。 */
-    private fun gradingStageOn(ch: ArrayList<Mat>, g: Np3ColorGrading) {
-        val l = ch[0]; val a = ch[1]; val b = ch[2]
-        val zones = listOfNotNull(
-            if (g.shadows.hue != 0 || g.shadows.chroma != 0 || g.shadows.brightness != 0)
-                (g.shadows to "shadows") else null,
-            if (g.midTone.hue != 0 || g.midTone.chroma != 0 || g.midTone.brightness != 0)
-                (g.midTone to "midTone") else null,
-            if (g.highlights.hue != 0 || g.highlights.chroma != 0 ||
-                g.highlights.brightness != 0) (g.highlights to "highlights") else null,
-        )
-        if (zones.isEmpty()) return
-        // L 0..100（32F Lab 输出即 0..100）；三区权重（blending 控过渡宽度、
-        // balance 平移中点）
-        val width = 10.0 + g.blending.coerceIn(0, 100) * 0.40   // 10~50
-        val mid = 50.0 + g.balance.coerceIn(-100, 100) * 0.25   // 25~75
-        val wS = zoneWeight(l, mid - width, mid - width / 2, descending = true)
-        val wH = zoneWeight(l, mid + width / 2, mid + width, descending = false)
-        val one = Mat(l.size(), l.type(), Scalar(1.0))
-        val wS2 = Mat(); Core.multiply(wS, wS, wS2)              // 平方过渡更自然
-        val wH2 = Mat(); Core.multiply(wH, wH, wH2)
-        val wM = Mat(); Core.subtract(one, wS2, wM); Core.subtract(wM, wH2, wM)
-        Core.max(wM, Scalar(0.0), wM)
-        try {
-            for ((v, key) in zones) {
-                val w = when (key) {
-                    "shadows" -> wS2; "midTone" -> wM; else -> wH2
-                }
-                applyGradingZone(l, a, b, w, v)
-            }
-        } finally {
-            wS.release(); wH.release(); wS2.release(); wH2.release(); wM.release()
-            one.release()
-        }
-    }
-
-    /** L 区间权重：descending=true 时 L<lo 为 1、>hi 为 0（反之为升序）。 */
-    private fun zoneWeight(l: Mat, lo: Double, hi: Double, descending: Boolean): Mat {
-        // t = clamp((l - lo) / (hi - lo), 0, 1)；descending 取 1-t
-        val t = Mat()
-        Core.subtract(l, Scalar(lo), t)
-        Core.multiply(t, Scalar(1.0 / (hi - lo)), t)
-        val one = Mat(l.size(), l.type(), Scalar(1.0))
-        val zero = Mat(l.size(), l.type(), Scalar(0.0))
-        Core.min(t, one, t)
-        Core.max(t, zero, t)
-        val w = Mat()
-        if (descending) {
-            Core.subtract(one, t, w)
-        } else {
-            t.copyTo(w)
-        }
-        t.release(); one.release(); zero.release()
-        return w
-    }
-
-    private fun applyGradingZone(l: Mat, a: Mat, b: Mat, w: Mat,
-                                 v: Np3ColorGradingValues) {
-        // 色相旋转与幅度缩放同为极坐标操作——同时动时合并为一趟 polarToCart
-        //（与混色器同款合并，2026-10-11 性能轮）
-        if (v.hue != 0 && v.chroma != 0) {
-            val dRad = Mat()
-            Core.multiply(w, Scalar(Math.PI / 180.0 * GRADING_HUE_DEG *
-                    v.hue / 100.0), dRad)
-            val ang = Mat(); Core.phase(a, b, ang)
-            val ang2 = Mat(); Core.add(ang, dRad, ang2)
-            val k = 1.0 + GRADING_CHROMA * v.chroma / 100.0
-            val scale = Mat()
-            Core.multiply(w, Scalar(k - 1.0), scale)
-            Core.add(scale, Scalar(1.0), scale)
-            val amp = Mat(); Core.magnitude(a, b, amp)
-            Core.multiply(amp, scale, amp)
-            val aN = Mat(); val bN = Mat()
-            Core.polarToCart(amp, ang2, aN, bN)
-            aN.copyTo(a); bN.copyTo(b)
-            dRad.release(); ang.release(); ang2.release(); scale.release()
-            amp.release(); aN.release(); bN.release()
-        } else if (v.hue != 0) {
-            // 极坐标旋转（同 blender；Δ = w * hueK）
-            val dRad = Mat()
-            Core.multiply(w, Scalar(Math.PI / 180.0 * GRADING_HUE_DEG *
-                    v.hue / 100.0), dRad)
-            val ang = Mat(); Core.phase(a, b, ang)
-            val ang2 = Mat(); Core.add(ang, dRad, ang2)
-            val amp = Mat(); Core.magnitude(a, b, amp)
-            val aN = Mat(); val bN = Mat()
-            Core.polarToCart(amp, ang2, aN, bN)
-            aN.copyTo(a); bN.copyTo(b)
-            dRad.release(); ang.release(); ang2.release(); amp.release()
-            aN.release(); bN.release()
-        } else if (v.chroma != 0) {
-            val k = 1.0 + GRADING_CHROMA * v.chroma / 100.0
-            val scale = Mat()
-            Core.multiply(w, Scalar(k - 1.0), scale)
-            Core.add(scale, Scalar(1.0), scale)
-            val aS = Mat(); val bS = Mat()
-            Core.multiply(a, scale, aS); Core.multiply(b, scale, bS)
-            aS.copyTo(a); bS.copyTo(b)
-            aS.release(); bS.release(); scale.release()
-        }
-        if (v.brightness != 0) {
-            val dL = Mat()
-            Core.multiply(w, Scalar(GRADING_BRIGHT_L * v.brightness / 100.0), dL)
-            Core.add(l, dL, l)
-            dL.release()
-        }
+        Imgproc.cvtColor(lab, band, Imgproc.COLOR_Lab2RGB)
     }
 }

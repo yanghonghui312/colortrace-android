@@ -39,25 +39,35 @@ object SemanticSegmentation {
      * u8 构造完全一致——u8 = (clip*255+0.5) 截断，对不透明 Bitmap 而言
      * 位图字节就是同一个值）。返回 (cls 256² u8, probs CHW 6×256² float32)。
      */
-    fun segmentMat(net: Net, src8: Mat): Pair<ByteArray, FloatArray> {
-        val w = src8.cols()
-        val h = src8.rows()
-        val src = src8
-        val small = Mat()
-        Imgproc.resize(src, small, Size(INPUT_SIDE.toDouble(), INPUT_SIDE.toDouble()),
-                       0.0, 0.0, Imgproc.INTER_AREA)
+    fun segmentMat(net: Net, src8: Mat): Pair<ByteArray, FloatArray> =
+        infer(net, inputBytes(src8))
+
+    internal fun inputBytes(src8: Mat): ByteArray {
         val side = INPUT_SIDE
         val px = side * side
         val smallU8 = ByteArray(px * 3)
-        small.get(0, 0, smallU8)
+        val small = Mat()
+        try {
+            Imgproc.resize(src8, small, Size(side.toDouble(), side.toDouble()),
+                           0.0, 0.0, Imgproc.INTER_AREA)
+            small.get(0, 0, smallU8)
+        } finally { small.release() }
+        return smallU8
+    }
+
+    internal fun infer(net: Net, smallU8: ByteArray): Pair<ByteArray, FloatArray> {
+        val side = INPUT_SIDE
+        val px = side * side
         val f32 = FloatArray(px * 3)
         for (i in f32.indices) f32[i] = (smallU8[i].toInt() and 0xFF) / 255f
-        val blob = Mat(1, f32.size, CvType.CV_32F)
-        blob.put(0, 0, f32)
-        net.setInput(blob.reshape(1, intArrayOf(1, side, side, 3)))
-        val out = net.forward().reshape(1, side)
         val logits = FloatArray(px * 6)
-        out.get(0, 0, logits)
+        val blob = Mat(intArrayOf(1, side, side, 3), CvType.CV_32F)
+        try {
+            blob.put(intArrayOf(0, 0, 0, 0), f32)
+            net.setInput(blob)
+            val out = net.forward()
+            try { out.get(IntArray(out.dims()), logits) } finally { out.release() }
+        } finally { blob.release() }
 
         val cls = ByteArray(px)
         val probsChw = FloatArray(6 * px)
@@ -120,43 +130,41 @@ class RegionEngine constructor(private val model: ContentModel,
         val sigma = maxOf(1.0, minOf(wh, ww) * 0.004)
         val dstSize = Size(ww.toDouble(), wh.toDouble())
 
-        fun channel(c: Int): Mat {
-            val m = Mat(side, side, CvType.CV_32F)
-            m.put(0, 0, probsChw.copyOfRange(c * px, (c + 1) * px))
-            return m
-        }
-        // 先逐通道线性上采样，再求和（桌面 pw[i]=resize(...) 后 w["skin"]=pw[2]+pw[3]）
-        fun resized(c: Int): Mat {
-            val r = Mat()
-            Imgproc.resize(channel(c), r, dstSize, 0.0, 0.0, Imgproc.INTER_LINEAR)
-            return r
-        }
-        fun blurAdd(mats: List<Mat>): Mat {
-            val sum = Mat.zeros(wh, ww, CvType.CV_32F)
-            for (m in mats) Core.add(sum, m, sum)
-            Imgproc.GaussianBlur(sum, sum, Size(0.0, 0.0), sigma)
-            return sum
-        }
-        val skin = blurAdd(listOf(resized(2), resized(3)))   // BODY_SKIN + FACE_SKIN
-        val hair = blurAdd(listOf(resized(1)))
-        val cloth = blurAdd(listOf(resized(4)))
-        val bg = blurAdd(listOf(resized(0), resized(5)))     // BG + OTHERS
-
-        // 归一化 Σw=1（键序 skin→hair→cloth→bg，float32）。
-        // 每个字段先整块 get 成 FloatArray 再归一化：逐像素 Mat.get 是 JNI 级
-        // 开销（≤1600px 时 ww×wh 即全分辨率，可达数百万次调用），批量读的
-        // 数值与累加序完全一致 ⇒ 逐位不变。
-        val fields = arrayOf(skin, hair, cloth, bg)
         val n = wh * ww
-        val flat = Array(4) { i -> FloatArray(n).also { fields[i].get(0, 0, it) } }
-        val out = Array(4) { FloatArray(n) }
+        // 按原顺序逐通道上采样再相加，所有区域复用同一对工作图。
+        val channel = Mat(side, side, CvType.CV_32F)
+        val sum = Mat()
+        val tmp = Mat()
+        val input = FloatArray(px)
+        fun resize(c: Int, dst: Mat) {
+            probsChw.copyInto(input, 0, c * px, (c + 1) * px)
+            channel.put(0, 0, input)
+            Imgproc.resize(channel, dst, dstSize, 0.0, 0.0, Imgproc.INTER_LINEAR)
+        }
+        fun field(first: Int, second: Int? = null): FloatArray {
+            resize(first, sum)
+            if (second != null) {
+                resize(second, tmp)
+                Core.add(sum, tmp, sum)
+            }
+            Imgproc.GaussianBlur(sum, sum, Size(0.0, 0.0), sigma)
+            return FloatArray(n).also { sum.get(0, 0, it) }
+        }
+        val flat = try {
+            arrayOf(field(2, 3), field(1), field(4), field(0, 5))
+        } finally {
+            channel.release()
+            sum.release()
+            tmp.release()
+        }
+        // 同一像素的四个权重求和后即可原地归一化，顺序仍为皮肤、头发、衣物、背景。
         for (i in 0 until n) {
             var s = 0f
             for (r in 0 until 4) s += flat[r][i]
             val denom = maxOf(s, 1e-6f)
-            for (r in 0 until 4) out[r][i] = flat[r][i] / denom
+            for (r in 0 until 4) flat[r][i] /= denom
         }
-        return RegionField(out[0], out[1], out[2], out[3], ww, wh)
+        return RegionField(flat[0], flat[1], flat[2], flat[3], ww, wh)
     }
 
     private fun fullRes(weights: FloatArray, ww: Int, wh: Int, w: Int, h: Int):
@@ -281,6 +289,8 @@ class RegionEngine constructor(private val model: ContentModel,
      */
     fun prepareTiled(src32: Mat, src8: Mat, withLut: Boolean = true,
                      withHardMasks: Boolean = false,
+                     segmentation: Pair<ByteArray, FloatArray>? = null,
+                     onSegmented: (() -> Unit)? = null,
                      timing: ((String, Double) -> Unit)? = null): Tiled {
         val w = src32.cols()
         val h = src32.rows()
@@ -295,7 +305,9 @@ class RegionEngine constructor(private val model: ContentModel,
                 "withLut=true 需要 encoder 基方法（统计类传 withLut=false）")
             enc.lutFor(enc.thumbFromMat(src32)).also { lap("thumb+lut") }
         } else null
-        val (cls, probs) = SemanticSegmentation.segmentMat(selfieNet, src8); lap("seg")
+        val (cls, probs) = segmentation ?: SemanticSegmentation.segmentMat(selfieNet, src8)
+        onSegmented?.invoke()
+        lap("seg")
         val field = regionWeights(probs, w, h); lap("weights")
 
         // hard 掩码来源（P2.15）：256² 类图最近邻上采样到全分辨率——与桌面
@@ -330,16 +342,20 @@ class RegionEngine constructor(private val model: ContentModel,
      * [prepareTiled] 的子集（seg → weights → skin 上采样），不建 LUT、
      * 不算其余三区（省 3 张全图 Mat 的 native 驻留）。返回的 Mat 用完 release。
      */
-    fun skinWeightFull(src8: Mat, w: Int, h: Int): Mat {
-        val (_, probs) = SemanticSegmentation.segmentMat(selfieNet, src8)
+    fun skinWeightFull(src8: Mat, w: Int, h: Int, probabilities: FloatArray? = null): Mat {
+        val probs = probabilities ?: SemanticSegmentation.segmentMat(selfieNet, src8).second
         val field = regionWeights(probs, w, h)
         val m = Mat(field.wh, field.ww, CvType.CV_32F)
-        m.put(0, 0, field.skin)
         val dst = Mat()
-        Imgproc.resize(m, dst, Size(w.toDouble(), h.toDouble()),
-                       0.0, 0.0, Imgproc.INTER_LINEAR)   // 与 prepareTiled.toFull 同参
-        m.release()
-        return dst
+        try {
+            m.put(0, 0, field.skin)
+            Imgproc.resize(m, dst, Size(w.toDouble(), h.toDouble()),
+                           0.0, 0.0, Imgproc.INTER_LINEAR)
+            return dst
+        } catch (e: Throwable) {
+            dst.release()
+            throw e
+        } finally { m.release() }
     }
 
     /**

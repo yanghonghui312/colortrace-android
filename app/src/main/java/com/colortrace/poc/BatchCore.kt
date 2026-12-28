@@ -93,6 +93,8 @@ suspend fun runBatchCore(
                 // 原始 = 不缩放；预压缩 = 短边目标（P2.21）。缩放在**解码这一步**做——
                 // LUT 是从内容图的 128² 缩略图算的（EncoderEngine.thumbFromMat），
                 // 所以"先缩再走管线"与"全尺寸走完再缩"的画面几乎一致，但快数倍。
+                val smoothing = if (com.colortrace.engine.SkinSmoothing.amount(develop) > 0f)
+                    withContext(engineDispatcher) { repo.exportSmoothing(uri, develop) } else null
                 val full: Bitmap = if (prefetchIdx == idx && prefetch != null) {
                     val wait0 = System.currentTimeMillis()
                     val pre = prefetch!!.await()
@@ -141,7 +143,8 @@ suspend fun runBatchCore(
                     renderer.processToJpeg(full, mode, job.strength, develop,
                                        job.protectStrength, film = film, np3 = np3,
                                        np3Strength = job.strength,
-                                       devCurve = curve) { d, n ->
+                                       devCurve = curve,
+                                       smoothing = smoothing) { d, n ->
                             cb.onStep(idx, total, d, n)
                         }
                 }

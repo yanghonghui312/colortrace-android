@@ -2,6 +2,7 @@ package com.colortrace.poc
 
 import android.graphics.Bitmap
 import com.colortrace.DebugLog
+import com.colortrace.engine.BandWorkers
 import com.colortrace.engine.ContentModel
 import com.colortrace.engine.DevelopTransform
 import com.colortrace.engine.FilmLayer
@@ -12,12 +13,16 @@ import com.colortrace.engine.LabConv
 import com.colortrace.engine.Lut3D
 import com.colortrace.engine.NativeKernels
 import com.colortrace.engine.RegionEngine
+import com.colortrace.engine.PreviewSegmentation
 import com.colortrace.engine.RegionStatEngine
 import com.colortrace.engine.SkinWeight
+import com.colortrace.engine.SkinSmoothing
 import com.colortrace.engine.StatEngine
 import org.opencv.core.CvType
+import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.dnn.Net
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 全分辨率分块管线：Bitmap（任意 MP）→ 追色 → Bitmap，Java 堆上只存在
@@ -94,9 +99,13 @@ class TiledPipeline(private val model: ContentModel,
         /** 恒等迁移（NP3 会话）：mapped=src ⇒ apply 段一律走直通混合（不进
          *  chroma 锚定分支——对恒等映射是无意义开销 + LAB 往返浮点噪声）。 */
         val identity: Boolean = false,
+        // 仅 processToJpeg 内部使用。src 已含强度和分区融合，不能再重放。
+        internal val blended: Boolean = false,
     ) {
         fun release() {
-            src.release(); mapped.release(); tiled?.release()
+            src.release()
+            if (mapped !== src) mapped.release()
+            tiled?.release()
             skinMask?.release(); skinMask = null
         }
 
@@ -115,10 +124,13 @@ class TiledPipeline(private val model: ContentModel,
      * [migrate] 源段循环**同构的分块流式**：段缓冲复用，堆上峰值 ≈ 段大小；
      * 大 Mat 在 native 侧（不受 Java 堆限制）。
      */
-    fun identityMigration(bitmap: Bitmap, mode: ProtectMode = ProtectMode.OFF): Migration {
+    fun identityMigration(bitmap: Bitmap, mode: ProtectMode = ProtectMode.OFF): Migration =
+        identityMigration(bitmap, mode, null)
+
+    private fun identityMigration(bitmap: Bitmap, mode: ProtectMode, preview: PreviewSegmentation?): Migration {
         val w = bitmap.width
         val h = bitmap.height
-        val rows = maxOf(1, BAND_PIXELS / w)
+        val rows = minOf(h, maxOf(1, BAND_PIXELS / w))
         val bands = (h + rows - 1) / rows
         val src = Mat(h, w, CvType.CV_32FC3)
         // M12f：REGION 保护需要 u8 源（语义分割输入）——与 migrate 的 useRegion
@@ -131,9 +143,11 @@ class TiledPipeline(private val model: ContentModel,
         val nMax = w * rows
         val nLast = w * (h - (bands - 1) * rows)
         val intsF = IntArray(nMax); val fbF = FloatArray(nMax * 3)
-        val intsT = IntArray(nLast); val fbT = FloatArray(nLast * 3)
+        val intsT = if (nLast == nMax) intsF else IntArray(nLast)
+        val fbT = if (nLast == nMax) fbF else FloatArray(nLast * 3)
         val bbF = if (wantRegionMask) ByteArray(nMax * 3) else null
-        val bbT = if (wantRegionMask) ByteArray(nLast * 3) else null
+        val bbT = if (wantRegionMask && nLast != nMax) ByteArray(nLast * 3) else bbF
+        val reader = BitmapBandReader(bitmap, rows)
         var src8: Mat? = null
         for (b in 0 until bands) {
             val y0 = b * rows
@@ -141,22 +155,11 @@ class TiledPipeline(private val model: ContentModel,
             val full = rh == rows
             val ints = if (full) intsF else intsT
             val fb = if (full) fbF else fbT
-            bitmap.getPixels(ints, 0, w, 0, y0, w, rh)
+            reader.read(ints, y0, rh)
             val n = w * rh
-            for (i in 0 until n) {
-                val p = ints[i]
-                fb[i * 3] = ((p shr 16) and 0xFF) / 255f
-                fb[i * 3 + 1] = ((p shr 8) and 0xFF) / 255f
-                fb[i * 3 + 2] = (p and 0xFF) / 255f
-            }
-            if (bbF != null) {
-                val bb = if (full) bbF else bbT!!
-                for (p in 0 until n) {
-                    val v = ints[p]
-                    bb[3 * p] = ((v shr 16) and 0xFF).toByte()
-                    bb[3 * p + 1] = ((v shr 8) and 0xFF).toByte()
-                    bb[3 * p + 2] = (v and 0xFF).toByte()
-                }
+            val bb = if (full) bbF else bbT
+            unpackArgb(ints, n, fb, bb)
+            if (bb != null) {
                 val m8 = src8 ?: Mat(h, w, CvType.CV_8UC3).also { src8 = it }
                 m8.put(y0, 0, bb, 0, n * 3)   // byte[] 有 offset 重载
             }
@@ -169,7 +172,7 @@ class TiledPipeline(private val model: ContentModel,
             wantRegionMask -> {
                 val t0 = System.nanoTime()
                 skinMask = RegionEngine(model, selfieNet!!, PROTECT_UNUSED)
-                    .skinWeightFull(src8!!, w, h)
+                    .skinWeightFull(src8!!, w, h, preview?.get(bitmap, selfieNet, src8)?.second)
                 src8?.release()
                 DebugLog.i("migrate| np3 skin mask ${fmt((System.nanoTime() - t0) / 1e6)}ms " +
                         "mode=$mode ${w}x${h}")
@@ -184,8 +187,8 @@ class TiledPipeline(private val model: ContentModel,
         // 2026-10-12 内存/提速优化：恒等迁移 mapped 与 src **同一 Mat（别名）**——
         // 恒等语义下两者本就逐位相等，此前 src.clone() 白付一份全图 f32（20MP
         // 预览 ~240MB / 60MP 导出 ~720MB 原生内存 + 一次全图 memcpy）。mapped
-        // 在整条管线里只读（applyBandCore/render/processToJpeg 全部 get），别名
-        // 安全；release() 对同一对象二次 release 是 OpenCV no-op。
+        // 在迁移和预览阶段只读，别名
+        // 安全；导出将独占的引用移交后才允许原地修改。
         return Migration(src, src, null, null, w, h, mode, rows, bands,
                          skinMask, identity = true)
     }
@@ -217,7 +220,17 @@ class TiledPipeline(private val model: ContentModel,
      * 填充循环上报（total=bands）。
      */
     fun migrate(bitmap: Bitmap, mode: ProtectMode,
-                onProgress: (Int, Int) -> Unit = { _, _ -> }): Migration {
+                onProgress: (Int, Int) -> Unit = { _, _ -> }): Migration =
+        migrate(bitmap, mode, null, onProgress)
+
+    internal fun migrate(bitmap: Bitmap, mode: ProtectMode, preview: PreviewSegmentation?,
+                         onProgress: (Int, Int) -> Unit = { _, _ -> }): Migration =
+        prepare(bitmap, mode, preview, null, onProgress)
+
+    private class ExportBlend(val strength: Float, val protect: Float)
+
+    private fun prepare(bitmap: Bitmap, mode: ProtectMode, preview: PreviewSegmentation?,
+                        export: ExportBlend?, onProgress: (Int, Int) -> Unit): Migration {
         val lapAll = Lap()
         var w = bitmap.width
         var h = bitmap.height
@@ -230,10 +243,14 @@ class TiledPipeline(private val model: ContentModel,
             scaled
         } else bitmap
 
-        val rows = maxOf(1, BAND_PIXELS / w)
+        val rows = minOf(h, maxOf(1, BAND_PIXELS / w))
         val bands = (h + rows - 1) / rows
         // 恒等模型（NP3 风格会话，M12b）：不跑统计/编码器，mapped=src 恒等
-        if (model is ContentModel.None) return identityMigration(bitmap, mode)
+        if (model is ContentModel.None) {
+            // 和追色路径共用 60MP 上限；不能再把未缩放的原图送入恒等迁移。
+            return try { identityMigration(src, mode, preview) }
+            finally { if (src !== bitmap) src.recycle() }
+        }
         // P2.15：REGION 的语义随基档而不同——
         //   - encoder / 统计类（plain）：全局映射 + 语义皮肤保护（applyBandMapped）；
         //   - RegionStat（分区预设）：每区独立统计映射（桌面 `apply_region` 不忽略
@@ -260,9 +277,10 @@ class TiledPipeline(private val model: ContentModel,
             val nMax = w * rows
             val nLast = w * (h - (bands - 1) * rows)
             val intsF = IntArray(nMax); val fbF = FloatArray(nMax * 3)
-            val intsT = IntArray(nLast); val fbT = FloatArray(nLast * 3)
+            val intsT = if (nLast == nMax) intsF else IntArray(nLast)
+            val fbT = if (nLast == nMax) fbF else FloatArray(nLast * 3)
             val bbF = if (useRegion) ByteArray(nMax * 3) else null
-            val bbT = if (useRegion) ByteArray(nLast * 3) else null
+            val bbT = if (useRegion && nLast != nMax) ByteArray(nLast * 3) else bbF
             // 统计类在源段循环里顺带累加（免额外全图扫描；float64 归约）。
             // LabStats：单遍 Σx/Σx²（std=sqrt(max(Σx²/n−mean²,0))，与桌面两遍式
             // 在 double 下差 ≪ u8 量化，金标锁）；ot 的协方差需先有全图均值 ⇒
@@ -273,6 +291,7 @@ class TiledPipeline(private val model: ContentModel,
             val nPxTotal = w.toLong() * h
             val labMean = DoubleArray(3)
             val labStd = DoubleArray(3)
+            val reader = BitmapBandReader(src, rows)
             val lapSrc = Lap()
             for (b in 0 until bands) {
                 val y0 = b * rows
@@ -281,28 +300,9 @@ class TiledPipeline(private val model: ContentModel,
                 val n = w * r
                 val ints = if (full) intsF else intsT
                 val fb = if (full) fbF else fbT
-                src.getPixels(ints, 0, w, 0, y0, w, r)
+                reader.read(ints, y0, r)
                 val bb: ByteArray? = if (bbF != null) (if (full) bbF else bbT!!) else null
-                if (NativeKernels.useNative &&
-                    NativeKernels.argbToRgbF32(ints, n, fb, bb)) {
-                    // native 快路径（2026-10-01 性能轮）：ARGB → RGB f32 (+RGB u8)
-                    // 一趟 C 循环，逐位同式（通道 /255f + RGB 序）；失败原样走下式
-                } else {
-                    for (p in 0 until n) {
-                        val v = ints[p]
-                        fb[3 * p] = (v shr 16 and 0xFF) / 255f
-                        fb[3 * p + 1] = (v shr 8 and 0xFF) / 255f
-                        fb[3 * p + 2] = (v and 0xFF) / 255f
-                    }
-                    if (bb != null) {
-                        for (p in 0 until n) {
-                            val v = ints[p]
-                            bb[3 * p] = (v shr 16 and 0xFF).toByte()
-                            bb[3 * p + 1] = (v shr 8 and 0xFF).toByte()
-                            bb[3 * p + 2] = (v and 0xFF).toByte()
-                        }
-                    }
-                }
+                unpackArgb(ints, n, fb, bb)
                 src32.put(y0, 0, fb)
                 if (labSum != null) {
                     // reinhard：LAB 统计（当前图自身的 src 侧统计量）。
@@ -355,6 +355,7 @@ class TiledPipeline(private val model: ContentModel,
             }
             val srcMs = lapSrc.ms()
             if (src !== bitmap) src.recycle()
+            if (export != null) bitmap.recycle()
 
             // ---- 引擎准备（按模型分发）：encoder=LUT/分割；统计类=内容统计 → 映射参数 ----
             var thumbLutMs = 0.0; var segMs = 0.0; var weightsMs = 0.0; var toFullMs = 0.0
@@ -365,13 +366,15 @@ class TiledPipeline(private val model: ContentModel,
             var otMuSrc: DoubleArray? = null
             var otCov: Array<DoubleArray>? = null
             var regionPlan: RegionStatEngine.Plan? = null
+            val shared = if (useRegion && src === bitmap) preview?.get(bitmap, selfieNet!!, src8!!) else null
             when (model) {
                 is ContentModel.None ->
                     throw IllegalStateException("unreachable：None 已在 migrate 开头恒等早退")
                 is ContentModel.Encoder -> {
                     if (useRegion) {
                         val region = RegionEngine(model.engine, selfieNet!!, PROTECT_UNUSED)
-                        tiled = region.prepareTiled(src32, src8!!) { name, ms ->
+                        tiled = region.prepareTiled(src32, src8!!, segmentation = shared,
+                            onSegmented = { src8?.release(); src8 = null }) { name, ms ->
                             when (name) {
                                 "thumb+lut" -> thumbLutMs = ms
                                 "seg" -> segMs = ms
@@ -393,7 +396,7 @@ class TiledPipeline(private val model: ContentModel,
                     // P2.15：分区统计档——分割 + 权重 + 全分辨率类图（hard 掩码来源）
                     tiled = if (useRegion) RegionEngine(model, selfieNet!!, PROTECT_UNUSED)
                         .prepareTiled(src32, src8!!, withLut = false,
-                                      withHardMasks = true) { name, ms ->
+                                      withHardMasks = true, segmentation = shared) { name, ms ->
                             when (name) {
                                 "seg" -> segMs = ms
                                 "weights" -> weightsMs = ms
@@ -412,7 +415,7 @@ class TiledPipeline(private val model: ContentModel,
                         // 统计类分区保护：分割+权重照跑（withLut=false，不建 encoder LUT），
                         // mapped 由下方物化循环给统计类仿射——融合层与基方法无关
                         val region = RegionEngine(model, selfieNet!!, PROTECT_UNUSED)
-                        tiled = region.prepareTiled(src32, src8!!, withLut = false) { name, ms ->
+                        tiled = region.prepareTiled(src32, src8!!, withLut = false, segmentation = shared) { name, ms ->
                             when (name) {
                                 "seg" -> segMs = ms
                                 "weights" -> weightsMs = ms
@@ -433,7 +436,7 @@ class TiledPipeline(private val model: ContentModel,
                 val mu = DoubleArray(3) { rgbSum!![it] / nPxTotal }
                 val outer = Array(3) { DoubleArray(3) }
                 val scanF = FloatArray(nMax * 3)
-                val scanT = FloatArray(nLast * 3)
+                val scanT = if (nLast == nMax) scanF else FloatArray(nLast * 3)
                 val outer6 = DoubleArray(6)
                 for (b in 0 until bands) {
                     val y0 = b * rows
@@ -495,6 +498,17 @@ class TiledPipeline(private val model: ContentModel,
                 tiled?.releaseCls()   // 类图只在统计期用，别让它驻留整个会话
             }
 
+            // 单次分区导出只需一条 LUT 输出。融合内核逐块读完源数据后才写回。
+            if (export != null && model is ContentModel.Encoder && tiled != null &&
+                NativeKernels.useNative && src32.isContinuous && continuousWeights(tiled)) {
+                val lap = Lap()
+                try {
+                    blendExport(src32, tiled, checkNotNull(lut), rows, bands, export, onProgress)
+                } finally { tiled.release() }
+                DebugLog.i("migrate| encoder export ${w}x$h total=${fmt(lapAll.ms())}ms " +
+                    "src=${fmt(srcMs)} seg=${fmt(segMs)} toFull=${fmt(toFullMs)} lut+blend=${fmt(lap.ms())}")
+                return Migration(src32, src32, null, null, w, h, mode, rows, bands, blended = true)
+            }
             // ---- 物化全强度输出（与 strength 无关；render 复用，避免重算） ----
             val lapMap = Lap()
             val mapped = Mat(h, w, CvType.CV_32FC3)
@@ -646,6 +660,7 @@ class TiledPipeline(private val model: ContentModel,
                      np3: Np3Recipe? = null,
                      np3Strength: Float = 1f,
                      devCurve: List<com.colortrace.engine.np3.Np3ToneCurvePoint>? = null,
+                     smoothing: SkinSmoothing? = null,
                      isCancelled: () -> Boolean = { false }
     ): RenderResult {
         if (isCancelled()) throw kotlinx.coroutines.CancellationException(
@@ -659,20 +674,42 @@ class TiledPipeline(private val model: ContentModel,
         var np3Ms = 0.0
         var curveMs = 0.0; var detailMs = 0.0
         var filmOk = true        // film 开启时由 apply 回填；跳过 = false 传给调用方
-        val buf = BandBuf(m.w * m.rows)
         // film/NP3/曲线/细节开启：逐段出图改写全图 f32 Mat（这些算子的核窗
         // 跨段，不能逐段 u8），render 完成后 曲线→USM→NP3→film 分段处理再 u8
         // 回 Bitmap。预览图小（≤2MP），全图 f32 驻留 ~9-24MB。都关闭时此 Mat
         // 不分配（零变化）。
-        val outF32 = if (filmOn || np3On || curveOn || detailOn)
+        val fuse = canFuse(m)
+        val outF32 = if (filmOn || np3On || curveOn || detailOn || smoothing != null || fuse)
             Mat(m.h, m.w, CvType.CV_32FC3) else null
         try {
+            // 预览会话还要反复使用。恒等映射在强度端点只需复制，保留非端点浮点混合顺序。
+            val direct = outF32 != null && m.identity && dev == null && (strength == 0f || strength == 1f)
+            val buf = if (direct || fuse) null else BandBuf(m.w * m.rows)
             for (b in 0 until m.bands) {
                 if (isCancelled()) throw kotlinx.coroutines.CancellationException(
                     "render cancelled at band $b/${m.bands}")
                 val y0 = b * m.rows
                 val r = minOf(m.rows, m.h - y0)
                 val n = m.w * r
+                if (fuse) {
+                    val t = System.nanoTime()
+                    fuseRows(m, outF32!!, y0, n, strength, protect)
+                    val d = System.nanoTime()
+                    applyMs += (d-t)/1e6
+                    developRows(outF32, y0, n, dev)
+                    devMs += (System.nanoTime()-d)/1e6
+                    onProgress(b + 1, m.bands)
+                    continue
+                }
+                if (buf == null) {
+                    val src = m.src.rowRange(y0, y0 + r)
+                    try {
+                        val dst = outF32!!.rowRange(y0, y0 + r)
+                        try { src.copyTo(dst) } finally { dst.release() }
+                    } finally { src.release() }
+                    onProgress(b + 1, m.bands)
+                    continue
+                }
                 // 完整段复用缓冲；最后不完整段用精确尺寸临时数组——
                 // native fuseBand 校验所有数组等长，超配会假失败（P2.12）
                 val use = if (r == m.rows) buf else BandBuf(n)
@@ -741,6 +778,7 @@ class TiledPipeline(private val model: ContentModel,
                                       keepGain = protect)
                     np3Ms = (System.nanoTime() - tn) / 1e6
                 }
+                smoothing?.apply(outF32)
                 val tf = System.nanoTime()
                 if (filmOn) filmOk = applyFilm(outF32, film!!)
                 filmMs = (System.nanoTime() - tf) / 1e6
@@ -777,6 +815,9 @@ class TiledPipeline(private val model: ContentModel,
                     "curveActive=$curveOn detailActive=$detailOn " +
                     "np3Active=$np3On filmActive=$filmOn")
             return RenderResult(out, !filmOn || filmOk)
+        } catch (t: Throwable) {
+            out.recycle()
+            throw t
         } finally {
             outF32?.release()
         }
@@ -802,6 +843,130 @@ class TiledPipeline(private val model: ContentModel,
                                            *  导出照常成功，调用方应提示用户不静默）。 */
                                           val filmApplied: Boolean = true)
 
+    // 仅用于同一进程对照测试，0 走完整浮点图路径。
+    internal var np3ExportWorkers = 8
+
+    // 分割先读完整 RGB8。分割完成后每段先还原浮点值，再把同一行覆盖成编码用 BGR。
+    // 只调用一次 getPixels，宽色域转换与 identityMigration 一致。
+    private fun stageRegionRgb(bitmap: Bitmap, rgb8: Mat, rows: Int) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val next = AtomicInteger()
+        BandWorkers.run(np3ExportWorkers) {
+            val argb = IntArray(w * rows)
+            val floats = FloatArray(argb.size * 3)
+            val bytes = ByteArray(floats.size)
+            while (true) {
+                val y = next.getAndAdd(rows)
+                if (y >= h) break
+                val count = minOf(rows, h - y)
+                bitmap.getPixels(argb, 0, w, 0, y, w, count)
+                unpackArgb(argb, w * count, floats, bytes)
+                rgb8.put(y, 0, bytes, 0, w * count * 3)
+            }
+        }
+    }
+
+    // 先精修再分级，保护混合的基准是精修后的 RGB。每个工作线程仅保留一段浮点图。
+    private fun exportLab(bitmap: Bitmap, params: FloatArray, quality: Int,
+                          dev: DevelopTransform?, regionGain: Float,
+                          progress: (Int, Int) -> Unit): JpegExport {
+        val w = bitmap.width
+        val h = bitmap.height
+        val rows = 16384 / w
+        val next = AtomicInteger()
+        val completed = AtomicInteger()
+        val caller = Thread.currentThread()
+        val total = 2 * ((h - 1) / (BAND_PIXELS / w) + 1)
+        val bgr = Mat()
+        val lut = Mat()
+        var mask: Mat? = null
+        try {
+            bgr.create(h, w, CvType.CV_8UC3)
+            val address = bgr.dataAddr()
+            val lap = Lap()
+            if (regionGain > 0f) {
+                stageRegionRgb(bitmap, bgr, rows)
+                bitmap.recycle()
+                mask = RegionEngine(model, checkNotNull(selfieNet), PROTECT_UNUSED)
+                    .skinWeightFull(bgr, w, h)
+                // 精确复现 unpackArgb 的 /255f，乘预先舍入的倒数可能改变末位。
+                lut.create(1, 256, CvType.CV_32F)
+                lut.put(0, 0, FloatArray(256) { it / 255f })
+            }
+            val skin = mask
+            BandWorkers.run(np3ExportWorkers) {
+                val argb = IntArray(if (skin == null) w * rows else 0)
+                val pixels = FloatArray(argb.size * 3)
+                val rgb = Mat()
+                val lab = Mat()
+                val pre = Mat()
+                var reported = 0
+                try {
+                    while (true) {
+                        val y = next.getAndAdd(rows)
+                        if (y >= h) break
+                        val r = minOf(rows, h - y)
+                        val n = w * r
+                        if (skin == null) {
+                            bitmap.getPixels(argb, 0, w, 0, y, w, r)
+                            unpackArgb(argb, n, pixels, null)
+                            rgb.create(r, w, CvType.CV_32FC3)
+                            rgb.put(0, 0, pixels)
+                        } else {
+                            val src = bgr.rowRange(y, y + r)
+                            try { Core.LUT(src, lut, rgb) } finally { src.release() }
+                        }
+                        if (dev != null && !NativeKernels.developMat(rgb.dataAddr(), n, dev.paramVector)) {
+                            val input = FloatArray(n * 3)
+                            val output = FloatArray(input.size)
+                            rgb.get(0, 0, input)
+                            dev.applyInto(input, output)
+                            rgb.put(0, 0, output)
+                        }
+                        if (skin != null) rgb.copyTo(pre)
+                        Np3Renderer.gradeBand(rgb, lab, params)
+                        if (skin != null) {
+                            val weights = skin.rowRange(y, y + r)
+                            try {
+                                Np3Renderer.blendWithKeepMap(rgb, pre, weights, 1f, regionGain)
+                            } finally { weights.release() }
+                        }
+                        if (!NativeKernels.rgbToBgrMat(rgb.dataAddr(), address + 3L * y * w, n)) {
+                            val fallback = FloatArray(n * 3)
+                            rgb.get(0, 0, fallback)
+                            val bytes = ByteArray(n * 3)
+                            kotlinRgbToBgr(fallback, bytes, n)
+                            bgr.put(y, 0, bytes)
+                        }
+                        val done = (completed.addAndGet(r).toLong() * total / h).toInt()
+                        if (Thread.currentThread() === caller && done > reported && done < total) {
+                            reported = done
+                            progress(done, total)
+                        }
+                    }
+                } finally {
+                    pre.release()
+                    lab.release()
+                    rgb.release()
+                }
+            }
+            if (skin == null) bitmap.recycle()
+            mask?.release()
+            mask = null
+            progress(total, total)
+            DebugLog.i("np3| streaming render ${lap.ms()}ms")
+            val encode = Lap()
+            val bytes = encodeJpeg444FromBgr(bgr, quality)
+            DebugLog.i("encodeJpeg| ${fmt(encode.ms())}ms q=$quality ${w}x$h -> ${bytes.size}B")
+            return JpegExport(bytes, w, h)
+        } finally {
+            mask?.release()
+            lut.release()
+            bgr.release()
+        }
+    }
+
     fun processToJpeg(bitmap: Bitmap, mode: ProtectMode, strength: Float,
                       develop: Map<String, Float>? = null,
                       protect: Float = 1f, quality: Int = 100,
@@ -809,10 +974,22 @@ class TiledPipeline(private val model: ContentModel,
                       np3: Np3Recipe? = null,
                       np3Strength: Float = 1f,
                       devCurve: List<com.colortrace.engine.np3.Np3ToneCurvePoint>? = null,
+                      smoothing: SkinSmoothing? = null,
                       onProgress: (Int, Int) -> Unit = { _, _ -> }): JpegExport {
         var bands = 1
         val m: Migration = try {
-            migrate(bitmap, mode) { d, t ->
+            if (smoothing == null && np3ExportWorkers > 0 && model is ContentModel.None &&
+                (mode == ProtectMode.OFF || (mode == ProtectMode.REGION && selfieNet != null)) &&
+                np3 != null && np3Strength == 1f && strength == 1f &&
+                devCurve.isNullOrEmpty() && !FilmLayer.active(film) && NativeKernels.useNative &&
+                bitmap.width <= 16384 && bitmap.width.toLong() * bitmap.height in 262144L..MAX_PIXELS) {
+                Np3Renderer.labOnlyParams(np3)?.let {
+                    val dev = planStages(develop, devCurve, film, np3).dev
+                    val gain = if (mode == ProtectMode.REGION) protect else 0f
+                    return exportLab(bitmap, it, quality, dev, gain, onProgress)
+                }
+            }
+            prepare(bitmap, mode, null, ExportBlend(strength, protect)) { d, t ->
                 bands = t
                 onProgress(d, t * 2)
             }
@@ -821,8 +998,10 @@ class TiledPipeline(private val model: ContentModel,
             throw e
         }
         bitmap.recycle()                 // 迁移不再读它；回收省一份全图驻留
-        val outBgr = Mat(m.h, m.w, CvType.CV_8UC3)
         var mReleased = false
+        var ownedMask: Mat? = null
+        var ownedOutput: Mat? = null
+        val outBgr = Mat()
         try {
             val (effDevelop, dev, curveRaw, curveOn, detailUsms, detailOn, filmOn, np3On) =
                 planStages(develop, devCurve, film, np3)
@@ -830,19 +1009,46 @@ class TiledPipeline(private val model: ContentModel,
             // 段），循环后 曲线→细节→NP3 → FilmLayer 分段处理、再 u8 直写 outBgr。film 的
             // 内存代价由「迁移会话提前释放」抵消——60MP 时 src+mapped ~1.4GB 的
             // 释放远大于全图 f32（预压缩 66MB / 60MP 720MB）的驻留。
-            val outF32 = if (filmOn || np3On || curveOn || detailOn)
-                Mat(m.h, m.w, CvType.CV_32FC3) else null
-            val buf = BandBuf(m.w * m.rows)
-            val bgr = ByteArray(m.w * m.rows * 3)
+            val fuse = canFuse(m)
+            val needsFloat = filmOn || np3On || curveOn || detailOn || smoothing != null || fuse || m.blended
+            if (!needsFloat) outBgr.create(m.h, m.w, CvType.CV_8UC3)
+            // 导出独占迁移结果；rowRange 持有独立引用，释放会话后可直接原地处理。
+            val lapAll = Lap()
+            val direct = needsFloat && m.identity && (strength == 0f || strength == 1f) &&
+                (dev == null || (np3ExportWorkers > 0 && NativeKernels.useNative && m.src.isContinuous &&
+                    NativeKernels.developMat(m.src.dataAddr(), m.w * m.h, dev.paramVector)))
+            val outF32 = when {
+                direct -> m.src.rowRange(0, m.h)
+                // 仅导出独占迁移。当前段读完即可覆写，后续段不依赖已处理的行。
+                needsFloat -> m.mapped.rowRange(0, m.h)
+                else -> null
+            }
+            ownedOutput = outF32
+            val buf = if (direct || fuse || m.blended) null else BandBuf(m.w * m.rows)
+            val bgr = if (needsFloat) null else ByteArray(m.w * m.rows * 3)
             var applyMs = 0.0; var devMs = 0.0; var u8Ms = 0.0; var filmMs = 0.0
             var filmOk = true        // film 开启时由 apply 回填；跳过 = false 传给调用方
-            val lapAll = Lap()
+            if (direct && dev != null) devMs = lapAll.ms()
             for (b in 0 until m.bands) {
                 val y0 = b * m.rows
                 val r = minOf(m.rows, m.h - y0)
                 val n = m.w * r
+                if (fuse || m.blended) {
+                    val t = System.nanoTime()
+                    checkNotNull(outF32)
+                    if (fuse) fuseRows(m, outF32, y0, n, strength, protect)
+                    val d = System.nanoTime()
+                    applyMs += (d-t)/1e6
+                    developRows(outF32, y0, n, dev)
+                    devMs += (System.nanoTime()-d)/1e6
+                    onProgress(m.bands + b + 1, m.bands * 2)
+                    continue
+                }
+                if (buf == null) {
+                    onProgress(m.bands + b + 1, m.bands * 2)
+                    continue
+                }
                 val use = if (r == m.rows) buf else BandBuf(n)
-                val useBgr = if (r == m.rows) bgr else ByteArray(n * 3)
                 m.src.get(y0, 0, use.rgb)
                 m.mapped.get(y0, 0, use.mapped)
 
@@ -862,6 +1068,7 @@ class TiledPipeline(private val model: ContentModel,
                     onProgress(m.bands + b + 1, m.bands * 2)
                     continue
                 }
+                val useBgr = if (r == m.rows) bgr!! else ByteArray(n * 3)
                 // float → u8 BGR：native 优先，失败回退 Kotlin（同式）
                 if (!NativeKernels.useNative ||
                     !NativeKernels.rgbToBgrU8(resultF, useBgr)) {
@@ -876,7 +1083,7 @@ class TiledPipeline(private val model: ContentModel,
                 // 三效果分段 + u8。M12f 例外：NP3 保护 mask 先偷走（release 不再
                 // 重复释放）——免克隆；protect≤0 = 保护全关，不偷（mask 随迁移
                 // 会话正常释放）
-                val keepMap = if (np3On && protect > 0f) m.takeSkinMask() else null
+                ownedMask = if (np3On && protect > 0f) m.takeSkinMask() else null
                 m.release(); mReleased = true
                 // M14c 追色风格段（曲线 → 细节，np3 之前；云创会话两段不启用）。
                 // 2026-10-12：同开时融合为一次 YCrCb 往返（省 2×cvtColor +
@@ -902,37 +1109,31 @@ class TiledPipeline(private val model: ContentModel,
                 if (np3On) {
                     val tn = System.nanoTime()
                     Np3Renderer.apply(outF32, np3!!, np3Strength,
-                                      keepMap = keepMap, keepGain = protect)
+                                      keepMap = ownedMask, keepGain = protect)
+                    ownedMask?.release()
+                    ownedMask = null
                     DebugLog.i("np3| export render ${(System.nanoTime() - tn) / 1e6}ms")
                 }
+                smoothing?.apply(outF32)
                 val tf = System.nanoTime()
                 if (filmOn) filmOk = applyFilm(outF32, film!!)
                 filmMs = (System.nanoTime() - tf) / 1e6
-                fun toBgr(f: FloatArray, dst: ByteArray, cnt: Int) {
-                    if (!NativeKernels.useNative ||
-                        !NativeKernels.rgbToBgrU8(f, dst)) {
-                        kotlinRgbToBgr(f, dst, cnt)
-                    }
-                }
                 val tu8 = System.nanoTime()
-                val seg = FloatArray(m.w * m.rows * 3)
-                for (b in 0 until m.bands) {
-                    val y0 = b * m.rows
-                    val r = minOf(m.rows, m.h - y0)
-                    val n = m.w * r
-                    val useBgr = if (r == m.rows) bgr else ByteArray(n * 3)
-                    if (r == m.rows) {
-                        outF32.get(y0, 0, seg)
-                        toBgr(seg, useBgr, n)
-                    } else {
-                        val tmp = FloatArray(n * 3)
-                        outF32.get(y0, 0, tmp)
-                        toBgr(tmp, useBgr, n)
+                outBgr.create(m.h, m.w, CvType.CV_8UC3)
+                if (!NativeKernels.useNative || !outF32.isContinuous || !outBgr.isContinuous ||
+                    !NativeKernels.rgbToBgrMat(outF32.dataAddr(), outBgr.dataAddr(), m.w * m.h)) {
+                    val seg = FloatArray(m.w * m.rows * 3)
+                    val bytes = ByteArray(seg.size)
+                    for (y in 0 until m.h step m.rows) {
+                        val n = m.w * minOf(m.rows, m.h - y)
+                        outF32.get(y, 0, seg)
+                        kotlinRgbToBgr(seg, bytes, n)
+                        outBgr.put(y, 0, bytes, 0, n * 3)
                     }
-                    outBgr.put(y0, 0, useBgr, 0, n * 3)
                 }
                 u8Ms += (System.nanoTime() - tu8) / 1e6
                 outF32.release()
+                ownedOutput = null
                 // 区分关闭、成功、失败；NP3/曲线也会进入本分支。
                 val filmState = when { !filmOn -> "off"; filmOk -> "on"; else -> "失败" }
                 DebugLog.i("filmBgr| ${fmt(filmMs)}ms (film $filmState)")
@@ -944,19 +1145,39 @@ class TiledPipeline(private val model: ContentModel,
 
             // 编码前先释放迁移会话：60MP 时 src32+mapped ≈1.4GB，编码期只留
             // 180MB BGR + JPEG 工作集，不再双倍压内存
-            m.release(); mReleased = true
+            if (!mReleased) { m.release(); mReleased = true }
             val t4 = System.nanoTime()
             val bytes = encodeJpeg444FromBgr(outBgr, quality)
             DebugLog.i("encodeJpeg| ${fmt((System.nanoTime() - t4) / 1e6)}ms q=$quality " +
                     "${m.w}x${m.h} -> ${bytes.size}B")
             return JpegExport(bytes, m.w, m.h, !filmOn || filmOk)
         } finally {
+            ownedMask?.release()
+            ownedOutput?.release()
             if (!mReleased) m.release()
             outBgr.release()
         }
     }
 
     /** Kotlin 回退：与 render 的 u8 同式、BGR 字节序（native 不可用时）。 */
+    private fun unpackArgb(ints: IntArray, n: Int, fb: FloatArray, bb: ByteArray?) {
+        if (NativeKernels.useNative && NativeKernels.argbToRgbF32(ints, n, fb, bb)) return
+        for (i in 0 until n) {
+            val v = ints[i]
+            val r = (v ushr 16) and 255
+            val g = (v ushr 8) and 255
+            val b = v and 255
+            fb[3*i] = r / 255f
+            fb[3*i + 1] = g / 255f
+            fb[3*i + 2] = b / 255f
+            if (bb != null) {
+                bb[3*i] = r.toByte()
+                bb[3*i + 1] = g.toByte()
+                bb[3*i + 2] = b.toByte()
+            }
+        }
+    }
+
     private fun kotlinRgbToBgr(rgb: FloatArray, out: ByteArray, n: Int) {
         fun u8(v: Float): Byte = ((v.coerceIn(0f, 1f) * 255f + 0.5f).toInt()).toByte()
         for (p in 0 until n) {
@@ -975,6 +1196,64 @@ class TiledPipeline(private val model: ContentModel,
         val rgb = FloatArray(n * 3)
         val mapped = FloatArray(n * 3)
         val outF = FloatArray(n * 3)
+    }
+
+    private fun blendExport(src: Mat, t: RegionEngine.Tiled, lut: Lut3D, rows: Int,
+                            bands: Int, blend: ExportBlend, progress: (Int, Int) -> Unit) {
+        val w = src.cols()
+        val scratch = Mat(rows, w, CvType.CV_32FC3)
+        try {
+            for (b in 0 until bands) {
+                val y = b*rows
+                val r = minOf(rows,src.rows()-y)
+                val input = src.rowRange(y,y+r)
+                val mapped = scratch.rowRange(0,r)
+                try {
+                    if (!lut.tryApplyMatBand(input,mapped,0,r)) {
+                        val pixels = FloatArray(w*r*3)
+                        input.get(0,0,pixels)
+                        mapped.put(0,0,lut.apply(pixels))
+                    }
+                    val offset = y.toLong()*w*4
+                    check(NativeKernels.fuseMat(input.dataAddr(),mapped.dataAddr(),
+                        t.wSkin.dataAddr()+offset,t.wHair.dataAddr()+offset,
+                        t.wCloth.dataAddr()+offset,t.wBg.dataAddr()+offset,
+                        input.dataAddr(),w*r,blend.protect,blend.strength)) { "导出分区融合失败" }
+                } finally { input.release(); mapped.release() }
+                progress(b+1,bands)
+            }
+        } finally { scratch.release() }
+    }
+
+    private fun continuousWeights(t: RegionEngine.Tiled) =
+        t.wSkin.isContinuous && t.wHair.isContinuous && t.wCloth.isContinuous && t.wBg.isContinuous
+
+    private fun canFuse(m: Migration): Boolean {
+        val t = m.tiled ?: return false
+        return NativeKernels.useNative && m.regionStat == null &&
+            m.src.isContinuous && m.mapped.isContinuous &&
+            continuousWeights(t)
+    }
+
+    private fun fuseRows(m: Migration, dest: Mat, y: Int, count: Int, strength: Float, protect: Float) {
+        val t = checkNotNull(m.tiled)
+        val offset = y.toLong() * m.w * 4
+        check(NativeKernels.fuseMat(m.src.dataAddr()+3*offset, m.mapped.dataAddr()+3*offset,
+            t.wSkin.dataAddr()+offset, t.wHair.dataAddr()+offset, t.wCloth.dataAddr()+offset,
+            t.wBg.dataAddr()+offset, dest.dataAddr()+3*offset, count, protect, strength)) {
+            "分区融合失败"
+        }
+    }
+
+    private fun developRows(dest: Mat, y: Int, count: Int, dev: DevelopTransform?) {
+        if (dev == null) return
+        if (!NativeKernels.developMat(dest.dataAddr()+y.toLong()*dest.cols()*12, count, dev.paramVector)) {
+            val src = FloatArray(count*3)
+            val out = FloatArray(src.size)
+            dest.get(y, 0, src)
+            dev.applyInto(src, out)
+            dest.put(y, 0, out)
+        }
     }
 
     private fun applyBandCore(m: Migration, y0: Int, r: Int, n: Int,

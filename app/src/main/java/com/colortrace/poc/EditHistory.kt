@@ -169,6 +169,7 @@ class EditHistory(initial: EditState, private val limit: Int = 100,
         /** 胶片感键 → 中文（开关键用组名，滑杆键走 SPEC 表）。 */
         private fun filmLabel(k: String): String = when (k) {
             "soft_on" -> "柔光"; "bloom_on" -> "光晕"; "grain_on" -> "颗粒"
+            "grain_style" -> "颗粒风格"
             else -> com.colortrace.engine.FilmLayer.SPEC_BY_KEY[k]?.cn ?: k
         }
 
@@ -194,12 +195,22 @@ class EditHistory(initial: EditState, private val limit: Int = 100,
                 }
             }
             for (k in (from.filmValues.keys + to.filmValues.keys).distinct()) {
+                if (k in com.colortrace.engine.GrainLevels.controls &&
+                    com.colortrace.engine.GrainLevels.selected(to.filmValues) != null) continue
                 val a = from.filmValues[k]; val b = to.filmValues[k]
                 if (a != b && a != null && b != null) {
+                    if (k == com.colortrace.engine.GrainLevels.LEVEL) {
+                        fun level(v: Float) = if (v < 1f) "自定义" else "${v.toInt()} 档"
+                        parts += "颗粒强度 ${level(a)}→${level(b)}"
+                        continue
+                    }
                     val label = filmLabel(k)
                     val isSwitch = k.endsWith("_on")
                     val fmt: (Float) -> String =
-                        if (isSwitch) { v -> if (v >= 0.5f) "开" else "关" }
+                        if (k == "grain_style") { v -> com.colortrace.engine.FilmLayer.run {
+                            grainStyles[grainStyle(v)]
+                        } }
+                        else if (isSwitch) { v -> if (v >= 0.5f) "开" else "关" }
                         else { v -> fmtNum(v) }
                     parts += "$label ${fmt(a)}→${fmt(b)}"
                 }

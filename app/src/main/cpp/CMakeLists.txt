@@ -7,7 +7,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(colortrace SHARED
     lab_conv.cpp
     kernels.cpp
-    film_kernels.cpp)
+    smoothing.cpp
+    film_kernels.cpp
+    grain_v2.cpp)
 
 # ---- 逐位纪律（见 android/docs/dev-log.md「C++/NEON 移植」）----
 # 参考实现是 float32 且刻意对齐 numpy：pow/cbrt 走 double 再截 float、乘加不重排。

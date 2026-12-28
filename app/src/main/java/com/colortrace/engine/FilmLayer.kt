@@ -17,10 +17,12 @@ import kotlin.math.min
  *  - 柔光/光晕是纯确定性算法，与桌面**同式同序**（float32；模糊用同一 OpenCV
  *    家族的 `Imgproc.GaussianBlur`）——u8 出图按 ≤1/255 金标协议对拍
  *    （`FilmTest.softBloomMatchesDesktop`）；
- *  - 颗粒是随机纹理：**不与桌面逐位**（两端各自确定性、算法/观感同构）——
+ *  - 经典颗粒是随机纹理：**不与桌面逐位**（两端各自确定性、算法/观感同构）——
  *    同款"粗网格高斯噪声 INTER_LINEAR 上采样 + 封顶 35% 像素级细噪声 +
  *    全图 std 归一（幅度 = σ·数量）"，RNG 用端内自有 splitmix64+Box-Muller，
  *    种子由 [filmSeed] 从 (h, w, 粗糙, 大小) 派生 ⇒ **端内同图同参逐位可复现**。
+ *  - Android V2 用共享多尺度纹理和随明暗变化的幅度，原地叠加到浮点 RGB。
+ *    位置仅由尺寸和坐标决定，调整数量、粗糙度和大小时不重新抽取随机位置。
  *
  * 接入点（性能设计，真机基线 5.5MP 单张 ~1.2s）：
  *  - film 关闭：渲染路径**零变化**（[active] 为 false 时不分配任何额外缓冲）；
@@ -52,17 +54,17 @@ object FilmLayer {
     private const val GRAIN_SIZE_K = 3.0f
     private const val GRAIN_STRIP = 1024
 
-    /** 滑杆全 11 键的默认值（与桌面 FILM_SPEC 的用户标定值一致，2026-10-02）。 */
+    private val oldGrain = mapOf("grain_amount" to 35f, "grain_rough" to 45f, "grain_size" to 30f)
+
+    /** 新编辑和重置跟随彩负标准档，旧快照缺失的参数仍使用历史默认值。 */
     val DEFAULTS: Map<String, Float> = mapOf(
         "soft_on" to 0f, "soft_strength" to 30f, "soft_range" to 60f,
         "soft_radius" to 50f,
         "bloom_on" to 0f, "bloom_strength" to 40f, "bloom_tint" to 40f,
-        "grain_on" to 0f, "grain_amount" to 35f, "grain_rough" to 45f,
-        "grain_size" to 30f,
-    )
+        "grain_on" to 0f,
+    ) + GrainLevels.preset(1, 3)
 
-    /** 滑杆规格（UI 与测试共用）：中文名 / 区间 / 默认 / 小数位（与桌面
-     *  FILM_SPEC 的用户标定值一致）。*_on 三键是开关，不进滑杆表。 */
+    /** 滑杆规格（UI 与测试共用）。*_on 三键是开关，不进滑杆表。 */
     data class Spec(val key: String, val cn: String, val min: Float,
                     val max: Float, val def: Float, val decimals: Int)
 
@@ -72,9 +74,9 @@ object FilmLayer {
         Spec("soft_radius", "柔光半径", 0f, 100f, 50f, 0),
         Spec("bloom_strength", "光晕强度", 0f, 100f, 40f, 0),
         Spec("bloom_tint", "光晕色调", 0f, 100f, 40f, 0),
-        Spec("grain_amount", "颗粒数量", 0f, 100f, 35f, 0),
-        Spec("grain_rough", "颗粒粗糙程度", 0f, 100f, 45f, 0),
-        Spec("grain_size", "颗粒大小", 0f, 100f, 30f, 0),
+        Spec("grain_amount", "颗粒数量", 0f, 100f, DEFAULTS.getValue("grain_amount"), 0),
+        Spec("grain_rough", "颗粒粗糙程度", 0f, 100f, DEFAULTS.getValue("grain_rough"), 0),
+        Spec("grain_size", "颗粒大小", 0f, 100f, DEFAULTS.getValue("grain_size"), 0),
     )
     val SPEC_BY_KEY: Map<String, Spec> = SPEC.associateBy { it.key }
 
@@ -85,15 +87,25 @@ object FilmLayer {
         "颗粒" to listOf("grain_on", "grain_amount", "grain_rough", "grain_size"),
     )
 
-    /** 缺省键补全（快照/批量旧数据只带部分键时对齐桌面 clamp 语义）。 */
+    // 存档 ID 固定。0 沿用旧 Lab 算法，1..4 对应原生 V2 的四个风格。
+    val grainStyles = listOf("经典", "彩负", "人像", "黑白", "高感")
+    fun grainStyle(value: Float?): Int = value?.toInt()?.takeIf {
+        it in grainStyles.indices && it.toFloat() == value
+    } ?: 0
+
+    /** 不带风格的旧胶片快照仍按经典路径渲染。 */
     fun normalize(params: Map<String, Float>?): Map<String, Float> {
-        if (params == null) return DEFAULTS
+        if (params.isNullOrEmpty()) return DEFAULTS
         val out = HashMap<String, Float>(DEFAULTS)
+        out.putAll(oldGrain)
         for ((k, v) in params) if (k in out) out[k] = v
+        out["grain_style"] = grainStyle(params["grain_style"]).toFloat()
+        if (GrainLevels.selected(params) == null)
+            out[GrainLevels.LEVEL] = -GrainLevels.last(params).toFloat()
         return out
     }
 
-    /** 三效果任一激活（开关开且对应量 >0；颗粒 = 数量或粗糙 >0）。 */
+    /** V2 数量为零时不渲染。经典颗粒保留旧版对粗糙度的判断。 */
     fun active(params: Map<String, Float>?): Boolean {
         if (params == null) return false
         val p = normalize(params)
@@ -101,8 +113,11 @@ object FilmLayer {
         fun v(k: String) = p[k] ?: 0f
         return (on("soft_on") && v("soft_strength") > 0f) ||
                 (on("bloom_on") && v("bloom_strength") > 0f) ||
-                (on("grain_on") && (v("grain_rough") > 0f || v("grain_amount") > 0f))
+                (on("grain_on") && grainEnabled(p))
     }
+
+    private fun grainEnabled(p: Map<String, Float>) = p.getValue("grain_amount") > 0f ||
+        (p.getValue("grain_style") == 0f && p.getValue("grain_rough") > 0f)
 
     /** 端内确定性种子（与桌面字符串格式无关——颗粒两端各自随机）。 */
     fun filmSeed(h: Int, w: Int, rough: Float, size: Float): Long {
@@ -119,6 +134,10 @@ object FilmLayer {
      * 调用方若保留产物，必须提示效果可能不完整。
      */
     fun apply(mat: Mat, params: Map<String, Float>): Boolean =
+        applyPreview(mat, params, mat.cols(), mat.rows())
+
+    /** 目标尺寸只用于颗粒采样，不写入用户参数、历史或批量任务。 */
+    internal fun applyPreview(mat: Mat, params: Map<String, Float>, targetW: Int, targetH: Int): Boolean =
         try {
             val p = normalize(params)
             val w = mat.cols()
@@ -141,12 +160,20 @@ object FilmLayer {
                           stepFor(h, w, min(h, w) * BLOOM_SIGMA_FRAC))
                 bloomMs = (System.nanoTime() - t) / 1e6
             }
-            if ((p["grain_on"] ?: 0f) >= 0.5f &&
-                ((p["grain_rough"] ?: 0f) > 0f || (p["grain_amount"] ?: 0f) > 0f)) {
+            if ((p["grain_on"] ?: 0f) >= 0.5f && grainEnabled(p)) {
                 val t = System.nanoTime()
-                grainPass(mat, p, filmSeed(h, w, p["grain_rough"] ?: 45f,
-                                           p["grain_size"] ?: 30f),
-                          stepFor(h, w, 0f))
+                val style = grainStyle(p["grain_style"])
+                if (style == 0) {
+                    val factor = maxOf(targetW.toFloat()/w, targetH.toFloat()/h)
+                    val classic = if (factor <= 1f) p else classicPreview(p, factor)
+                    grainPass(mat, classic, filmSeed(h, w, p.getValue("grain_rough"),
+                              p.getValue("grain_size")), stepFor(h, w, 0f))
+                } else {
+                    require(mat.type() == CvType.CV_32FC3 && mat.isContinuous)
+                    fun unit(key: String) = p.getValue(key).coerceIn(0f, 100f) / 100f
+                    check(NativeKernels.filmGrainV2(mat.dataAddr(), w, h, style,
+                        unit("grain_amount"), unit("grain_size"), unit("grain_rough"), targetW, targetH))
+                }
                 grainMs = (System.nanoTime() - t) / 1e6
             }
             DebugLog.i("film| total=${"%.0f".format((System.nanoTime() - tAll0) / 1e6)}ms " +
@@ -171,7 +198,7 @@ object FilmLayer {
                        Size((src.cols() * 0.5).coerceAtLeast(1.0),
                             (src.rows() * 0.5).coerceAtLeast(1.0)),
                        0.0, 0.0, Imgproc.INTER_AREA)
-        Imgproc.GaussianBlur(sm, bd, Size(0.0, 0.0), sigma / 2, sigma / 2)
+        gaussianPass(sm, bd, sigma / 2)
         Imgproc.resize(bd, dst,
                        Size(src.cols().toDouble(), src.rows().toDouble()),
                        0.0, 0.0, Imgproc.INTER_LINEAR)
@@ -224,7 +251,7 @@ object FilmLayer {
         val w = mat.cols()
         val h = mat.rows()
         val apron = (ceil(4.0 * sigma) + 2).toInt()
-        val masked = Mat(); val dst = Mat(); val sm = Mat(); val bd = Mat()
+        val masked = Mat(); val sm = Mat(); val bd = Mat()
         try {
             for (y0 in 0 until h step step) {
                 val r = min(step, h - y0)
@@ -235,12 +262,13 @@ object FilmLayer {
                 masked.create(rowsSub, w, CvType.CV_32FC3)
                 NativeKernels.filmBloomMaskMat(mat.dataAddr(), yA, masked.dataAddr(),
                                                0L, rowsSub, w)  // 不生成未使用的单通道 mask。
-                blurHalf(masked, dst, sigma.toDouble(), sm, bd)
-                NativeKernels.filmBloomApplyMat(mat.dataAddr(), y0, dst.dataAddr(), a,
+                // 缩小后不再读取原来的高光图，放大结果可写回同一块内存。
+                blurHalf(masked, masked, sigma.toDouble(), sm, bd)
+                NativeKernels.filmBloomApplyMat(mat.dataAddr(), y0, masked.dataAddr(), a,
                                                 r, w, bloom, tint)
             }
         } finally {
-            masked.release(); dst.release(); sm.release(); bd.release()
+            masked.release(); sm.release(); bd.release()
         }
     }
 
@@ -248,6 +276,19 @@ object FilmLayer {
     //      细噪声条带 → 全图 std 归一 → 逐段 L 通道加噪（LAB 往返在 native） ----
     // 噪声全程驻留 noiseMat（native，w×h）——旧的 FloatArray(w·h) + noiseMat
     // 双份是全尺寸导出 OOM 的另一大头。
+
+    // 经典路径保持 Lab 生成器。按粗颗粒相关长度和细噪声的面积平均估算缩图方差。
+    private fun classicPreview(p: Map<String, Float>, ratio: Float): Map<String, Float> {
+        val size = p.getValue("grain_size") / 100f
+        val scale = 1f + GRAIN_SIZE_K * size * size
+        val fine = GRAIN_FINE_MAX * p.getValue("grain_rough") / 100f
+        val spread = kotlin.math.sqrt(1f + (ratio * ratio - 1f) / (scale * scale))
+        val coarse = (1f - fine) * (1f - fine)
+        val gain = kotlin.math.sqrt((coarse / (spread * spread) + fine * fine / (ratio * ratio)) /
+            (coarse + fine * fine))
+        return p + mapOf("grain_amount" to p.getValue("grain_amount") * gain,
+            "grain_size" to 100f * kotlin.math.sqrt(maxOf(0f, scale / ratio - 1f) / GRAIN_SIZE_K))
+    }
 
     private fun grainPass(mat: Mat, p: Map<String, Float>, seed: Long, step: Int) {
         val w = mat.cols()
@@ -259,31 +300,34 @@ object FilmLayer {
         val hk = maxOf(2, ceil(h / k).toInt())
         val wk = maxOf(2, ceil(w / k).toInt())
 
-        val baseMat = Mat(hk, wk, CvType.CV_32FC1)
-        NativeKernels.filmGrainBaseMat(seed, baseMat.dataAddr(), hk * wk)
         val noiseMat = Mat()
-        Imgproc.resize(baseMat, noiseMat, Size(w.toDouble(), h.toDouble()),
-                       0.0, 0.0, Imgproc.INTER_LINEAR)
-        baseMat.release()
+        try {
+            val base = if (hk == h && wk == w) noiseMat else Mat()
+            try {
+                base.create(hk, wk, CvType.CV_32FC1)
+                NativeKernels.filmGrainBaseMat(seed, base.dataAddr(), hk * wk)
+                if (base !== noiseMat) {
+                    Imgproc.resize(base, noiseMat, Size(w.toDouble(), h.toDouble()),
+                                   0.0, 0.0, Imgproc.INTER_LINEAR)
+                }
+            } finally { if (base !== noiseMat) base.release() }
 
-        // 细噪声条带（端内顺序与桌面条带结构同构；RNG 用派生种子续流）。
-        // native 条带并行：每条带独立子流（seed+si）⇒ 与串行版逐位一致。
-        val fine = GRAIN_FINE_MAX * rough
-        if (fine > 0f) {
-            NativeKernels.filmGrainScaleMat(noiseMat.dataAddr(), w * h, 1f - fine)
-            NativeKernels.filmGrainBandsMat(seed, (h + GRAIN_STRIP - 1) / GRAIN_STRIP,
-                                            GRAIN_STRIP, w, h, fine,
-                                            noiseMat.dataAddr())
-        }
-        NativeKernels.filmGrainNormalizeMat(noiseMat.dataAddr(), w * h,
-                                            GRAIN_SIGMA_L * amount)
+            val fine = GRAIN_FINE_MAX * rough
+            if (fine > 0f) {
+                NativeKernels.filmGrainScaleMat(noiseMat.dataAddr(), w * h, 1f - fine)
+                NativeKernels.filmGrainBandsMat(seed, (h + GRAIN_STRIP - 1) / GRAIN_STRIP,
+                                                GRAIN_STRIP, w, h, fine,
+                                                noiseMat.dataAddr())
+            }
+            NativeKernels.filmGrainNormalizeMat(noiseMat.dataAddr(), w * h,
+                                                GRAIN_SIGMA_L * amount)
 
-        // 逐段 L 通道加噪（点态、就地写回；噪声按同行窗直读 noiseMat）
-        for (y0 in 0 until h step step) {
-            val r = min(step, h - y0)
-            NativeKernels.filmGrainBandMat(mat.dataAddr(), y0, noiseMat.dataAddr(),
-                                           r, w)
-        }
-        noiseMat.release()
+            // 逐段 L 通道加噪（点态、就地写回；噪声按同行窗直读 noiseMat）
+            for (y0 in 0 until h step step) {
+                val r = min(step, h - y0)
+                NativeKernels.filmGrainBandMat(mat.dataAddr(), y0, noiseMat.dataAddr(),
+                                               r, w)
+            }
+        } finally { noiseMat.release() }
     }
 }

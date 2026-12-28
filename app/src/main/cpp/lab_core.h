@@ -11,6 +11,10 @@ namespace ct {
 /** RGB [0,1] 交错 → LAB（L∈[0,100]，a/b≈[-127,127]）。 */
 void rgbToLab(const float* rgb, float* out, std::size_t n);
 
+// 用全局映射的 L 修正融合结果，保留其 a/b。
+void mixGlobalLightness(const float* global, const float* fused, const float* skin,
+                        float* lab, std::size_t n);
+
 /** LAB → RGB [0,1]（越界裁剪）。 */
 void labToRgb(const float* lab, float* out, std::size_t n);
 

@@ -275,7 +275,7 @@ private enum class AdjustModule(val title: String) {
     // 文案与排序（2026-10-12 用户点单 + LR mobile 简体中文面板佐证：颜色/细节
     // 同名；色相分离 = 混色器+分级的用户口径；**排序** = 色彩类工具相邻——
     // 基础影调 → 颜色 → 色相分离 → 细节 → 曲线（LR 的 Light→Color→…→Detail 序））：
-    TONE("基础影调"), COLOR("颜色"), TINTING("色相分离"),
+    TONE("基础影调"), COLOR("颜色"), TINTING("色相分离"), PORTRAIT("人像"),
     DETAIL("细节"),
     // 曲线（2026-10-21 用户定）：**不再是独立页签**——它只有"一行摘要 + 编辑"
     // 的体量，却和「细节」（10 行滑杆）共用同一个 pager，切过去面板要收矮一大截，
@@ -356,6 +356,7 @@ internal fun AdjustPanel(
      *  胶片感"页签）都让位给曲线画布，状态得由外层持有。 */
     curveOpen: Boolean = false,
     onCurveOpenChange: (Boolean) -> Unit = {},
+    portraitContent: @Composable () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     // np3 会话下 recipe 恒非空（应用条目即建）；空时用默认配方兜底、行禁用
@@ -495,6 +496,23 @@ internal fun AdjustPanel(
                            .verticalScroll(rememberScrollState())
                            .padding(top = 4.dp)) {
                     when (tabs[page]) {
+                        AdjustModule.PORTRAIT -> {
+                            portraitContent()
+                            val smooth = (devValues["skin_on"] ?: 0f) >= .5f
+                            SettingRow(
+                                title = "纹理保留磨皮",
+                                subtitle = "保留细纹，身体强度减半，胶片前生效",
+                                checked = smooth,
+                                enabled = !controlsLocked && developEnabled,
+                                onCheckedChange = {
+                                    onDevelopValue("skin_on", if (it) 1f else 0f)
+                                    onFinished()
+                                },
+                            )
+                            DevKeyRow("skin_amount", false, busy, devValues,
+                                smooth && developEnabled && !controlsLocked, onDevelopValue,
+                                recipe, baseline, np3Live, onNp3Change, onFinished)
+                        }
                         AdjustModule.TONE -> {
                             // 曲线入口（2026-10-22 三修）：**行高与下方滑杆行统一**——
                             // 之前用了 TextButton（48dp 最小高度），整行比参数行高出一截，
@@ -687,6 +705,7 @@ private fun moduleActive(
     developEnabled: Boolean,
     devCurve: List<Np3ToneCurvePoint>? = null,
 ): Boolean = when (module) {
+    AdjustModule.PORTRAIT -> developEnabled && com.colortrace.engine.SkinSmoothing.amount(devValues) > 0f
     AdjustModule.TONE -> TONE_KEYS.any {
         keyActive(it, isNp3, devValues, recipe, baseline, np3Live, developEnabled) }
     AdjustModule.COLOR -> COLOR_KEYS.any {
@@ -1424,4 +1443,29 @@ private fun hitTest(off: Offset, pts: List<Np3ToneCurvePoint>,
         if (d < rPx && d < bestD) { best = i; bestD = d }
     }
     return best
+}
+
+@Composable
+internal fun PortraitControls(
+    showFaces: Boolean, faceStatus: String?, onShowFaces: (Boolean) -> Unit,
+    skinEnabled: Boolean, skinStatus: String?, onSkinEnabled: (Boolean) -> Unit, enabled: Boolean,
+) {
+    SettingRow(
+        title = "显示人脸框与关键点",
+        subtitle = faceStatus,
+        checked = showFaces,
+        onCheckedChange = onShowFaces,
+        enabled = enabled,
+    )
+    SettingRow(
+        title = "显示人像蒙版",
+        subtitle = "绿色面部 · 蓝色身体 · 红色五官保护",
+        checked = skinEnabled,
+        onCheckedChange = onSkinEnabled,
+        enabled = enabled,
+    )
+    Text(skinStatus ?: "仅预览，无需开启精修，保存时不带标记",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 6.dp))
 }

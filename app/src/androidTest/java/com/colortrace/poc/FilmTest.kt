@@ -25,6 +25,28 @@ import org.opencv.core.Mat
  */
 @RunWith(AndroidJUnit4::class)
 class FilmTest {
+    @Test fun previewMatchesAreaReducedGrain() {
+        for (style in 1..4) {
+            var last = 0.0
+            for (level in 1..6) {
+                val p = com.colortrace.engine.GrainLevels.preset(style, level) + ("grain_on" to 1f)
+                val full = Mat(1091, 721, CvType.CV_32FC3, org.opencv.core.Scalar.all(.5))
+                val small = Mat(227, 150, CvType.CV_32FC3, org.opencv.core.Scalar.all(.5))
+                val expected = Mat()
+                try {
+                    assertTrue(FilmLayer.apply(full, p))
+                    assertTrue(FilmLayer.applyPreview(small, p, full.cols(), full.rows()))
+                    org.opencv.imgproc.Imgproc.resize(full, expected, small.size(), 0.0, 0.0, org.opencv.imgproc.Imgproc.INTER_AREA)
+                    assertEquals(0.0, org.opencv.core.Core.norm(expected, small, org.opencv.core.Core.NORM_INF), 1e-6)
+                    org.opencv.core.Core.subtract(small, org.opencv.core.Scalar.all(.5), small)
+                    val energy = org.opencv.core.Core.norm(small)
+                    assertTrue("style=$style level=$level", energy > last)
+                    last = energy
+                } finally { full.release(); small.release(); expected.release() }
+            }
+        }
+    }
+
 
     @Before
     fun setUp() {
@@ -214,11 +236,65 @@ class FilmTest {
     }
 
     /** 颗粒端内锚：同图同参**逐位可复现**；幅度 = σ·数量；大小参数单调改尺度。 */
+    @Test fun grainV2ProfilesAndCompatibility() {
+        val w = 773
+        val h = 519
+        val legacy = mapOf("grain_on" to 1f)
+        val classic = legacy + ("grain_style" to 0f)
+        val v2 = FilmLayer.DEFAULTS + legacy
+        fun render(p: Map<String, Float>, gray: Double = 0.5): FloatArray {
+            val m = Mat(h, w, CvType.CV_32FC3, org.opencv.core.Scalar.all(gray))
+            try {
+                assertTrue(FilmLayer.apply(m, p))
+                val out = FloatArray(w*h*3)
+                m.get(0, 0, out)
+                return FloatArray(w*h) { i -> out[i*3] - gray.toFloat() }
+            } finally { m.release() }
+        }
+        fun power(v: FloatArray) = v.sumOf { (it * it).toDouble() } / v.size
+        fun variation(v: FloatArray): Double {
+            var sum = 0.0
+            for (i in 1 until v.size) if (i % w != 0) {
+                val d = v[i] - v[i-1]
+                sum += d*d
+            }
+            return sum / v.size / power(v)
+        }
+        assertTrue(render(legacy).contentEquals(render(classic)))
+        assertEquals(0f, FilmLayer.normalize(legacy).getValue("grain_style"), 0f)
+        assertEquals(1f, v2.getValue("grain_style"), 0f)
+        val off = v2 + ("grain_amount" to 0f)
+        assertTrue(!FilmLayer.active(off) && render(off).all { it == 0f })
+        val outputs = mutableListOf<FloatArray>()
+        for (style in 1..4) {
+            val p = v2 + ("grain_style" to style.toFloat())
+            val mid = render(p)
+            assertTrue(mid.contentEquals(render(p)))
+            assertTrue(outputs.none { it.contentEquals(mid) })
+            outputs.add(mid)
+            assertTrue(kotlin.math.abs(mid.average()) < 0.0005)
+            assertTrue(power(mid) > power(render(p, 0.1)))
+            assertTrue(power(mid) > power(render(p, 0.9)))
+            assertTrue(render(p, 0.0).all { it == 0f } && render(p, 1.0).all { it == 0f })
+        }
+        assertTrue(variation(render(v2 + ("grain_size" to 90f))) < variation(render(v2 + ("grain_size" to 10f))))
+        assertTrue(variation(render(v2 + ("grain_rough" to 90f))) > variation(render(v2 + ("grain_rough" to 10f))))
+        val mid = outputs.first()
+        val half = render(v2 + ("grain_amount" to v2.getValue("grain_amount") / 2f))
+        assertTrue(mid.indices.all { kotlin.math.abs(mid[it] - 2*half[it]) < 1e-6f })
+        // Tile boundaries should have comparable energy to the rest of the frame.
+        for (axis in listOf(1, w)) {
+            val edge = mid.indices.filter { (if (axis == 1) it % w else it / w) % 128 < 12 }
+            val ratio = edge.sumOf { (mid[it]*mid[it]).toDouble() } / edge.size / power(mid)
+            assertTrue(ratio in 0.85..1.15)
+        }
+    }
+
     @Test
     fun grainDeterministicAndStats() {
         val side = 128
         val params = FilmLayer.DEFAULTS +
-                mapOf("grain_on" to 1f, "grain_amount" to 35f,
+                mapOf("grain_on" to 1f, "grain_style" to 0f, "grain_amount" to 35f,
                       "grain_rough" to 45f, "grain_size" to 30f)
         fun run(): Pair<FloatArray, FloatArray> {
             val (m, _) = contentMat()
@@ -431,7 +507,7 @@ class FilmTest {
 
         // —— 颗粒 base / scale / bands / normalize：同参数两版逐位 ——
         run {
-            val hk = 9; val wk = 13
+            val hk = 511; val wk = 259
             val want = FloatArray(hk * wk)
             NativeKernels.filmGrainBase(12345L, hk * wk, want)
             val bm = Mat(hk, wk, CvType.CV_32FC1)
@@ -448,10 +524,19 @@ class FilmTest {
             assertBitsEq("grainScale", wantS, FloatArray(sn).also { s1m.get(0, 0, it) })
             s1m.release()
 
-            val bw = 97; val bh = 2048; val fine = 0.35f * 0.45f
+            val bw = 97; val bh = 1801; val fine = 0.35f * 0.45f
             val b1 = randF(bw * bh)
             val b2m = Mat(bh, bw, CvType.CV_32FC1).also { it.put(0, 0, b1.copyOf()) }
-            NativeKernels.filmGrainBands(777L, 2, 1024, bw, bh, fine, b1)
+            val arrayResult = b1.copyOf()
+            NativeKernels.filmGrainBands(777L, 2, 1024, bw, bh, fine, arrayResult)
+            // 独立按原始种子逐段生成，覆盖分块偏移和末段奇数样本。
+            for (i in 0..1) {
+                val offset = i * 1024 * bw
+                val strip = FloatArray(minOf(1024 * bw, b1.size - offset))
+                NativeKernels.filmGrainBase(777L + i, strip.size, strip)
+                for (j in strip.indices) b1[offset + j] += fine * strip[j]
+            }
+            assertBitsEq("grainBandsArray", b1, arrayResult)
             NativeKernels.filmGrainBandsMat(777L, 2, 1024, bw, bh, fine, b2m.dataAddr())
             assertBitsEq("grainBands", b1, FloatArray(bw * bh).also { b2m.get(0, 0, it) })
             b2m.release()

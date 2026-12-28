@@ -1,5 +1,10 @@
 package com.colortrace.poc
 
+import com.colortrace.engine.DetectedFace
+import com.colortrace.engine.FineMasks
+import com.colortrace.engine.PreviewSegmentation
+import com.colortrace.engine.SkinSmoothing
+
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -262,15 +267,58 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     var protect by remember { mutableStateOf(ProtectMode.OFF) }
     var protectStrength by remember { androidx.compose.runtime.mutableFloatStateOf(EditorDefaults.PROTECT_STRENGTH) }
     var showMask by remember { mutableStateOf(false) }       // 显示保护区域（叠加层）
+    var showFaces by remember { mutableStateOf(false) }
+    var skinEnabled by remember { mutableStateOf(false) }
+    val previewSegmentation = remember(activeBitmap) { PreviewSegmentation() }
+    var skinMasks by remember(activeBitmap) { mutableStateOf<FineMasks?>(null) }
+    var skinError by remember(activeBitmap) { mutableStateOf(false) }
+    var faces by remember(activeBitmap) { mutableStateOf<List<DetectedFace>?>(null) }
+    var faceError by remember(activeBitmap) { mutableStateOf(false) }
+    var developEnabled by remember { mutableStateOf(false) }
+    var devValues by remember { mutableStateOf(com.colortrace.engine.DevelopSpec.DEFAULTS) }
+    val smoothEnabled = developEnabled && SkinSmoothing.amount(devValues) > 0f
+    val needsMasks = skinEnabled || smoothEnabled
+    LaunchedEffect(previewVisible, activeBitmap, needsMasks || showFaces, needsMasks) {
+        val image = activeBitmap ?: return@LaunchedEffect
+        if (!previewVisible || (!needsMasks && !showFaces)) return@LaunchedEffect
+        if (faces == null) {
+            faceError = false
+            val detected = withContext(engineDispatcher) { repo.tryDetectFaces(image) }
+            if (image !== activeBitmap) return@LaunchedEffect
+            faces = detected
+            faceError = detected == null
+            // 定位重试成功后，旧的纯语义蒙版不能阻止重新计算五官。
+            if (!detected.isNullOrEmpty()) skinMasks = null
+        }
+        if (!needsMasks || skinMasks != null) return@LaunchedEffect
+        skinError = false
+        try {
+            val boxes = faces.orEmpty()
+            val masks = withContext(engineDispatcher) {
+                repo.portraitMasks(image, boxes, preview = previewSegmentation)
+            }
+            if (image === activeBitmap) skinMasks = masks
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DebugLog.e("人像蒙版生成失败", e)
+            if (image === activeBitmap) skinError = true
+        }
+    }
+    var skinOverlay by remember(skinMasks, skinEnabled) {
+        mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
+    }
+    LaunchedEffect(skinMasks, skinEnabled) {
+        val masks = skinMasks ?: return@LaunchedEffect
+        if (skinEnabled) {
+            skinOverlay = withContext(Dispatchers.Default) { masks.overlay().asImageBitmap() }
+        }
+    }
     // 方法档（P2.13）：选样片设备端 fit 用——encoder / reinhard / ot
     var fitMethod by remember { mutableStateOf("encoder") }
     // REGION 档未检测到人物（wSkin 峰值≈0）→ 提示改用肤色锁定（P2.11）
     var regionNoSkin by remember { mutableStateOf(false) }
     // 手动微调（P2.6）：enabled 开关 + 参数表（全键，缺省取 DevelopSpec.DEFAULTS）
-    var developEnabled by remember { mutableStateOf(false) }
-    var devValues by remember {
-        mutableStateOf(com.colortrace.engine.DevelopSpec.DEFAULTS)
-    }
     fun devActive() = developEnabled &&
             !com.colortrace.engine.DevelopSpec.isIdentity(devValues)
     // 胶片感（2026-10-02）：全 11 键参数表（三个 *_on 开关在内）；不进预设
@@ -644,8 +692,9 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                     // 可能无后缀）：NCP\0 = NP3 二进制；PK.. = ZIP（提示先解压）；
                     // 其余按文本（预设 JSON）
                     val text = withContext(Dispatchers.IO) {
-                        val bytes = context.contentResolver.openInputStream(uri)!!
-                            .use { it.readBytes() }
+                        val bytes = context.contentResolver.openInputStream(uri)
+                            ?.use { it.readPresetBytes() }
+                            ?: throw IllegalArgumentException("无法打开预设文件")
                         val isNp3 = bytes.size >= 4 &&
                                 bytes[0] == 'N'.code.toByte() &&
                                 bytes[1] == 'C'.code.toByte() &&
@@ -874,6 +923,8 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
 
     // 当前 URI 不变就复用预览；退到欢迎页或后台时暂停 UI 计算。
     var decodedUri by remember { mutableStateOf<Uri?>(null) }
+    var originalPixels by remember { mutableStateOf(0 to 0) }
+    var grainSize by remember { mutableStateOf(ExportSize.ORIGINAL) }
     LaunchedEffect(previewVisible, photos.getOrNull(activeIndex)?.uri) {
         if (!previewVisible) return@LaunchedEffect
         val item = photos.getOrNull(activeIndex) ?: return@LaunchedEffect
@@ -884,9 +935,12 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
         afterImg = null
         overlayImg = null
         try {
-            val bitmap = withContext(Dispatchers.IO) {
-                repo.decodeCapped(item.uri, EngineRepository.PREVIEW_MAX)
+            val (bitmap, dimensions) = withContext(Dispatchers.IO) {
+                var bounds = 0 to 0
+                val decoded = repo.decodeCapped(item.uri, EngineRepository.PREVIEW_MAX) { w, h -> bounds = w to h }
+                decoded to bounds
             }
+            originalPixels = dimensions
             activeBitmap = bitmap
             beforeImg = bitmap.asImageBitmap()
             decodedUri = item.uri
@@ -919,7 +973,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                 if (!previewActive.get() || wantedMigration.get() != key)
                     throw kotlinx.coroutines.CancellationException("迁移请求已过时")
                 val pipeline = TiledPipeline(key.first.model, repo.selfieNet)
-                val built = pipeline.migrate(key.second, key.third)
+                val built = pipeline.migrate(key.second, key.third, previewSegmentation)
                 val noSkin = (built.tiled != null || built.skinMask != null) && pipeline.regionSkinPeak(built) < 0.1f
                 withContext(Dispatchers.Main.immediate) {
                     if (previewActive.get() && wantedMigration.get() == key) {
@@ -950,11 +1004,14 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
         filmValues, np3Recipe, devCurve) { currentAdjustments() }
     val renderRequests = remember { kotlinx.coroutines.flow.MutableStateFlow<PreviewRenderRequest?>(null) }
     var renderedRequest by remember { mutableStateOf<PreviewRenderRequest?>(null) }
-    LaunchedEffect(wantedKey, migration, migrationKey, adjustments) {
+    val grainTarget = if (originalPixels.first > 0)
+        grainSize.dimensions(originalPixels.first, originalPixels.second) else originalPixels
+    val smoothMasks = skinMasks?.takeIf { smoothEnabled && !faces.isNullOrEmpty() }
+    LaunchedEffect(wantedKey, migration, migrationKey, adjustments, grainTarget, smoothMasks) {
         val key = wantedKey
         val m = migration
         renderRequests.value = if (key != null && migrationKey == key && m != null)
-            PreviewRenderRequest(key.first, key.second, m, adjustments) else null
+            PreviewRenderRequest(key.first, key.second, m, adjustments, grainTarget, smoothMasks) else null
     }
     LaunchedEffect(Unit) {
         var lastRenderAt = 0L
@@ -971,13 +1028,19 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                     if (!previewActive.get() || migration !== request.migration ||
                         wantedMigration.get() != Triple(request.session, request.bitmap, params.mode))
                         throw kotlinx.coroutines.CancellationException("出图请求已过时")
-                    TiledPipeline(request.session.model, repo.selfieNet).renderResult(
+                    TiledPipeline(request.session.model, repo.selfieNet) { mat, film ->
+                        com.colortrace.engine.FilmLayer.applyPreview(mat, film,
+                            maxOf(mat.cols(), request.grainTarget.first), maxOf(mat.rows(), request.grainTarget.second))
+                    }.renderResult(
                         request.migration, params.strength, params.develop, params.protectStrength,
                         params.film, np3 = params.np3, np3Strength = params.strength,
-                        devCurve = params.activeCurve, isCancelled = { !renderScope.isActive })
+                        devCurve = params.activeCurve,
+                        smoothing = request.masks?.let { SkinSmoothing(it, SkinSmoothing.amount(params.develop)) },
+                        isCancelled = { !renderScope.isActive })
                 }
                 if (showEdit && foreground && request.session === session && request.bitmap === activeBitmap &&
-                    migration === request.migration && params == currentAdjustments()) {
+                    migration === request.migration && params == currentAdjustments() &&
+                    request == renderRequests.value) {
                     afterImg = result.bitmap.asImageBitmap()
                     renderedRequest = request
                     if (!result.filmApplied) say("胶片效果应用失败，详见运行日志", MessageLevel.Warning)
@@ -1147,27 +1210,44 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     // 分享入口已按用户反馈取消（2026-09-29）：只保留"保存到相册"
     // P2.21：多一档"预压缩"（[ExportSize.SOCIAL]）——缩放在**解码**这一步做，
     // 与批量导出同一入口 [EngineRepository.decodeForExport]（见 BatchCore 里的等价性说明）
-    fun saveResult(size: ExportSize) {
+    var grainProof by remember { mutableStateOf<TiledPipeline.JpegExport?>(null) }
+    if (showEdit) grainProof?.let { proof ->
+        com.colortrace.poc.ui.GrainProofDialog(proof) { grainProof = null }
+    }
+    LaunchedEffect(showEdit) { if (!showEdit) grainProof = null }
+    fun saveResult(size: ExportSize, inspect: Boolean = false) {
         val item = photos.getOrNull(activeIndex) ?: return
         val s = session ?: return
         if (operations.has(UiOperations.Kind.Save) || operations.changingSource || BatchBus.state.value?.running == true) return
         val request = SaveRequest.capture(s, item.uri, size, currentAdjustments())
+        val capturedMasks = smoothMasks?.takeIf { decodedUri == request.uri }
         val token = operations.begin(UiOperations.Kind.Save, "正在读取照片…")
         status = null
         scope.launch {
             var full: Bitmap? = null
             try {
-                withContext(Dispatchers.IO) { full = repo.decodeForExport(request.uri, request.size.shortSide) }
                 val p = request.adjustments
+                val smoothing = capturedMasks?.let { SkinSmoothing(it, SkinSmoothing.amount(p.develop)) }
+                    ?: withContext(engineDispatcher) { repo.exportSmoothing(request.uri, p.develop) }
+                withContext(Dispatchers.IO) { full = repo.decodeForExport(request.uri, request.size.shortSide) }
                 val ex = withContext(engineDispatcher) {
                     TiledPipeline(request.session.model, repo.selfieNet).processToJpeg(
                         full!!, p.mode, p.strength, p.develop, p.protectStrength,
                         film = com.colortrace.engine.FilmLayer.normalize(p.filmValues),
-                        np3 = p.np3, np3Strength = p.strength, devCurve = p.activeCurve) { d, n ->
+                        np3 = p.np3, np3Strength = p.strength, devCurve = p.activeCurve,
+                        smoothing = smoothing) { d, n ->
                         scope.launch(Dispatchers.Main.immediate) {
-                            operations.progress(token, "正在导出 ${if (n > 0) d * 100 / n else 0}%")
+                            operations.progress(token, (if (inspect) "正在生成局部预览 " else "正在导出 ") +
+                                "${if (n > 0) d * 100 / n else 0}%")
                         }
                     }
+                }
+                if (inspect) {
+                    if (!ex.filmApplied) say("颗粒预览生成失败", MessageLevel.Warning)
+                    else if (showEdit && request.uri == photos.getOrNull(activeIndex)?.uri &&
+                        request.session === session && p == currentAdjustments() && size == grainSize)
+                        grainProof = ex
+                    return@launch
                 }
                 val saved = withContext(Dispatchers.IO) {
                     repo.saveJpegBytes(ex.bytes, "colortrace_${System.currentTimeMillis()}")
@@ -1175,14 +1255,15 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                 var message = if (saved.second) "已保存到相册（${ex.w}×${ex.h}）"
                     else "已保存到应用目录（${ex.w}×${ex.h}）"
                 if (!ex.filmApplied) message += "；胶片效果应用失败，详见运行日志"
-                say(message, if (ex.filmApplied) MessageLevel.Info else MessageLevel.Warning)
+                smoothing?.notice?.let { message += "；$it" }
+                say(message, if (ex.filmApplied && smoothing?.notice == null) MessageLevel.Info else MessageLevel.Warning)
                 DebugLog.i("保存完成 ${ex.w}x${ex.h} 导出=${request.size.label} mode=${p.mode} " +
                     "protect=${p.protectStrength} s=${p.strength} dev=${p.develop != null} 相册=${saved.second}")
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (e: Exception) {
                 DebugLog.e("保存失败", e)
-                say("保存失败，请重试或检查存储空间", MessageLevel.Error)
+                say(if (inspect) "局部预览生成失败，请重试" else "保存失败，请重试或检查存储空间", MessageLevel.Error)
             } finally {
                 full?.takeUnless { it.isRecycled }?.recycle()
                 operations.finish(token)
@@ -1528,7 +1609,37 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
         2 -> EditScreen(
                 before = beforeImg,
                 after = afterImg,
-                overlay = overlayImg,
+                overlay = if (showMask) overlayImg else null,
+                skinOverlay = skinOverlay,
+                skinEnabled = skinEnabled,
+                skinStatus = when {
+                    !needsMasks -> null
+                    smoothEnabled && (skinError || faceError) -> "定位失败，磨皮未生效"
+                    smoothEnabled && skinMasks == null -> "正在分析皮肤…"
+                    smoothEnabled && smoothMasks == null -> "未检测到人脸，磨皮未生效"
+                    smoothEnabled && smoothMasks?.notice != null -> smoothMasks.notice
+                    !skinEnabled -> null
+                    skinError -> "蒙版不可用，请关闭后重试"
+                    skinOverlay == null -> "正在生成人像蒙版…"
+                    faceError -> "人脸定位不可用，当前仅显示语义分割"
+                    faces.isNullOrEmpty() -> "未检测到人脸，仅显示语义分割"
+                    skinMasks?.notice != null -> skinMasks?.notice
+                    else -> null
+                },
+                onSkinEnabled = {
+                    skinEnabled = it
+                    if (it) showMask = false
+                },
+                faces = if (showFaces) faces.orEmpty() else emptyList(),
+                showFaces = showFaces,
+                faceStatus = when {
+                    !showFaces -> null
+                    faceError -> "定位失败，可关闭后重试"
+                    faces == null -> "正在定位…"
+                    faces.isNullOrEmpty() -> "未检测到人脸"
+                    else -> "检测到 ${faces?.size} 张人脸 · 仅预览"
+                },
+                onShowFaces = { showFaces = it },
                 busy = busy,
                 controlsLocked = operations.changingSource,
                 strength = strength,
@@ -1558,7 +1669,10 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                     }
                 },
                 filmValues = filmValues,
-                onFilmValue = { key, v -> if (!operations.changingSource) filmValues = filmValues + (key to v) },
+                onFilmChange = { patch -> if (!operations.changingSource) filmValues = filmValues + patch },
+                grainSize = grainSize,
+                onGrainSize = { grainSize = it },
+                onGrainProof = { saveResult(grainSize, inspect = true) },
                 isNp3 = sessionIsNp3,
                 np3Recipe = np3Recipe,
                 np3Baseline = np3RecipeBase,
@@ -1589,7 +1703,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                 onJumpHistory = { jumpToHistory(it) },
                 canSave = afterImg != null && renderedRequest?.let {
                     it.session === session && it.bitmap === activeBitmap && it.adjustments == adjustments &&
-                        migrationKey == wantedKey
+                        migrationKey == wantedKey && it.grainTarget == grainTarget
                 } == true,
                 // 退出编辑 = 一次明确的"会话结束"信号：顺手清一遍 App 内缓存副本
                 // （仍保留当前会话引用的照片，恢复功能不受影响）
@@ -1608,7 +1722,10 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                 onMethod = { newMethod -> switchMethod(newMethod) },
                 onProtect = { applyProtectMode(it) },
                 onProtectStrength = { protectStrength = it },
-                onShowMask = { showMask = it },
+                onShowMask = {
+                    showMask = it
+                    if (it) skinEnabled = false
+                },
                 onSelectPhoto = { activeIndex = it },
                 onRemovePhoto = { removePhoto(it) },
                 onAddPhotos = {

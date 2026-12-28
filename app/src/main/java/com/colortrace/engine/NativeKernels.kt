@@ -26,7 +26,15 @@ object NativeKernels {
     external fun lutApplyMat(table: DoubleArray, size: Int, rgbAddr: Long, outAddr: Long,
                              pixelOffset: Int, n: Int): Boolean
 
-    /** 四区融合整段：out 与 rgb 等长；四个权重数组长度 = rgb.size/3。 */
+    /** 连续 RGB32F 与四张单通道权重的首地址。仅导出允许 dest 与 mapped 相同。 */
+    external fun fuseMat(rgb: Long, mapped: Long, skin: Long, hair: Long, cloth: Long, bg: Long,
+                         dest: Long, count: Int, protect: Float, strength: Float): Boolean
+
+    /** 原地处理连续 RGB32F；发生错误时终止渲染，禁止对部分写回的结果再次磨皮。 */
+    external fun smoothTiles(rgb: Long, w: Int, h: Int, rows: Int,
+                             face: ByteArray, body: ByteArray, guard: ByteArray, bias: ByteArray,
+                             mw: Int, mh: Int, fine: Int, far: Int, wide: Int, near: Int, amount: Float)
+
     external fun fuseBand(rgb: FloatArray, mapped: FloatArray,
                           wSkin: FloatArray, wHair: FloatArray,
                           wCloth: FloatArray, wBg: FloatArray,
@@ -180,6 +188,8 @@ object NativeKernels {
                                    bloom: Float, tint: Float)
 
     /** 颗粒·标准正态序列直写 base 网格（hk×wk）。 */
+    external fun filmGrainV2(address: Long, width: Int, height: Int, style: Int,
+                             amount: Float, size: Float, rough: Float, targetW: Int, targetH: Int): Boolean
     external fun filmGrainBaseMat(seed: Long, baseAddr: Long, n: Int)
 
     /** 颗粒·噪声逐元素 *= inv（与顺序无关 ⇒ 与串行逐位一致）。 */
@@ -197,15 +207,12 @@ object NativeKernels {
                                   rows: Int, w: Int)
 
     // ---- NP3 lab 阶段单趟内核（2026-10-11 性能轮正解）----
-    // 混色器 + 分级的全部 Mat 链（20MP 真机 lab 5.5~6.6s ≈80%）合成一趟逐像素
-    // 循环 + parallel.h 多线程。输入 = split 后的 L/a/b 三个 CV_32FC1 通道
-    // （Mat.dataAddr 直传，零 Java 拷贝——2026-10-11 OOM 教训），**就地改写**。
-    // prm 打包见 [com.colortrace.engine.np3.Np3Renderer.buildLabKernelParams]；
-    // 语义锚与对拍口径（u8 ≤1/255）见 kernels.cpp np3LabCore 注释。
+    /** 连续 CV_32FC3 Lab 就地处理，参数布局见 StyleOps.buildStyleParams。 */
+    external fun np3LabMat(addr: Long, n: Int, params: FloatArray): Boolean
 
-    /** NP3 lab 单趟内核（Mat 指针版）：L/a/b 就地改写；失败返回 false（回退 Mat 链）。 */
-    external fun np3LabApply(lAddr: Long, aAddr: Long, bAddr: Long,
-                             w: Int, h: Int, prm: FloatArray): Boolean
+    /** 连续 RGB32F → 等尺寸 BGR8，必须为独立存储。 */
+    external fun rgbToBgrMat(src: Long, dst: Long, n: Int): Boolean
+
 
     /**
      * develop 全图 Mat 直传（2026-10-11 tone 阶段性能轮）：`Mat.dataAddr()`

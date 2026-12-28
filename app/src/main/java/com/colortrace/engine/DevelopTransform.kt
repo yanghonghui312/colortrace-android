@@ -64,6 +64,8 @@ object DevelopSpec {
     } + listOf(
         Param("grading.blending", "混合", "Blending", 0f, 100f, 50f, 0),
         Param("grading.balance", "平衡", "Balance", -100f, 100f, 0f, 0),
+        Param("skin_on", "纹理保留磨皮", "Skin smoothing", 0f, 1f, 0f, 0),
+        Param("skin_amount", "磨皮强度", "Smoothing", 0f, 100f, 45f, 0),
     )
     val BY_KEY = ALL.associateBy { it.key }
     val DEFAULTS = ALL.associate { it.key to it.def }
@@ -98,7 +100,8 @@ class DevelopTransform(values: Map<String, Float> = emptyMap()) {
     }
 
     private val p = DevelopSpec.clamp(values)
-    private val identity = DevelopSpec.isIdentity(p)
+    // 磨皮独立作用于调色后的图像，不能仅因开启磨皮而引入额外 Lab 往返。
+    private val identity = DevelopSpec.isIdentity(p - "skin_on" - "skin_amount")
 
     /** [NativeKernels.developApply] 的参数向量（键序 = [PARAM_VECTOR_KEYS]，
      *  后接 M14c 风格段打包（[StyleOps.buildStyleParams]，famCount 领头的
@@ -292,96 +295,117 @@ class DevelopTransform(values: Map<String, Float> = emptyMap()) {
  * M14c 风格段（混色器 + 分级）——np3LabCore 同式逐像素（Kotlin 参考/回退路径）。
  * [l] 为 0~100 制 L；a/b 就地改写；打包格式见 [StyleOps.buildStyleParams]。
  */
-private fun applyStyleSegment(
+internal fun applyStyleSegment(
     l: Float, a0: Float, b0: Float, prm: FloatArray,
 ): Triple<Float, Float, Float> {
     var l2 = l
     var av = a0
     var bv = b0
-    val famCount = prm[0].toInt()
-    val blendBase = 1 + famCount * 5
-    val zonesBase = blendBase + 3
-    val kSpan = (Math.PI / 3.0).toFloat()          // ±60° 族宽
-    val kTwoPi = (2.0 * Math.PI).toFloat()
-
-    // ---- 混色器（phase0 一次快照，族按声明序应用） ----
-    if (famCount > 0) {
-        var phase0 = atan2Compat(bv, av)
-        if (phase0 < 0f) phase0 += kTwoPi
-        for (f in 0 until famCount) {
-            val fp = 1 + f * 5
-            val center = prm[fp]
-            val hueRad = prm[fp + 1]
-            val chromaK1 = prm[fp + 2]
-            val dL = prm[fp + 3]
-            val polar = prm[fp + 4] != 0f
-            val absD = abs(phase0 - center)
-            val t = abs(kPiCompat - absD)
-            var w = 1f - (kPiCompat - t) / kSpan
-            if (w < 0f) w = 0f
-            if (w > 1f) w = 1f
-            if (polar) {
-                // amp 只在极坐标分支需要（chroma 缩放就地做；与 np3LabStyleOne 同步）
-                val amp = sqrtCompat(av * av + bv * bv)
-                val ang = phase0 + w * hueRad
-                val amp2 = amp * (1f + w * chromaK1)
-                av = amp2 * cosCompat(ang)
-                bv = amp2 * sinCompat(ang)
-            } else if (chromaK1 != 0f) {
-                val s = 1f + w * chromaK1
-                av *= s
-                bv *= s
-            }
-            if (dL != 0f) l2 += w * dL
+    val count = prm[0].toInt()
+    val base = 1 + count * 6
+    val pi = Math.PI.toFloat()
+    if (count > 0) {
+        val phase = kotlin.math.atan2(bv, av)
+        // 低色度时平滑退出，避免灰阶因微小色偏被混色器改亮度。
+        val gate = ((av * av + bv * bv) / 64f).coerceAtMost(1f)
+        var rotation = 0f
+        var gain = 1f
+        for (f in 0 until count) {
+            val k = 1 + f * 6
+            var d = phase - prm[k]
+            if (d < -pi) d += 2f * pi
+            if (d > pi) d -= 2f * pi
+            val w = gate * (1f - abs(d) * prm[k + if (d < 0) 1 else 2]).coerceAtLeast(0f)
+            rotation += w * prm[k + 3]
+            gain += w * prm[k + 4]
+            l2 += w * prm[k + 5]
         }
+        val cs = kotlin.math.cos(rotation) * gain
+        val sn = kotlin.math.sin(rotation) * gain
+        av = a0 * cs - b0 * sn
+        bv = a0 * sn + b0 * cs
     }
-
-    // ---- 分级（区权重取分级入口的 L 固定，每区相位重算） ----
-    val zonesOn = prm[blendBase + 2].toInt() == 1
-    if (zonesOn) {
-        val blending = prm[blendBase]
-        val balance = prm[blendBase + 1]
-        val width = 10f + blending * 0.40f
-        val mid = 50f + balance * 0.25f
-        val half = width * 0.5f
-        var tS = (l2 - (mid - width)) / half
-        tS = tS.coerceIn(0f, 1f)
-        val wS = (1f - tS) * (1f - tS)
-        var tH = (l2 - (mid + half)) / half
-        tH = tH.coerceIn(0f, 1f)
-        val wH = tH * tH
-        var wM = 1f - wS - wH
-        if (wM < 0f) wM = 0f
-        for (z in 0 until 3) {
-            val zp = zonesBase + z * 4
-            val hueRad = prm[zp]
-            val chromaK1 = prm[zp + 1]
-            val dL = prm[zp + 2]
-            val polar = prm[zp + 3] != 0f
-            val w = when (z) { 0 -> wS; 1 -> wM; else -> wH }
-            if (polar) {
-                // amp 只在极坐标分支需要（与 np3LabStyleOne 同步）
-                val amp = sqrtCompat(av * av + bv * bv)
-                var ang = atan2Compat(bv, av)
-                if (ang < 0f) ang += kTwoPi
-                ang += w * hueRad
-                val amp2 = amp * (1f + w * chromaK1)
-                av = amp2 * cosCompat(ang)
-                bv = amp2 * sinCompat(ang)
-            } else if (chromaK1 != 0f) {
-                val s = 1f + w * chromaK1
-                av *= s
-                bv *= s
+    if (prm[base + 2] != 0f) {
+        // 与 np3LabStyleOne 同步。NP3 v2 的中间调独立叠加，旧路径保持权重和为 1。
+        val calibrated = prm[base + 2] == 2f
+        val startL = l2
+        val startA = av
+        val startB = bv
+        var compress = 0f
+        if (calibrated) {
+            val x = (startL * 0.1f).coerceIn(0f, 10f)
+            val i = x.toInt().coerceAtMost(9)
+            val a = startA / 80f
+            val b = startB / 80f
+            val y = (startL - 50f) / 50f
+            fun response(j: Int) = prm[j] + a*prm[j+1] + b*prm[j+2] + a*b*prm[j+3] +
+                a*a*prm[j+4] + b*b*prm[j+5] + y*prm[j+6]
+            fun middle(j: Int) = a*y*prm[j] + b*y*prm[j+1] + y*y*prm[j+2] +
+                a*a*a*prm[j+3] + b*b*b*prm[j+4] + a*a*b*prm[j+5] + b*b*a*prm[j+6]
+            for (z in 0..2) {
+                val k = base + 3 + 32*z
+                val w = prm[k+i] + (x-i) * (prm[k+i+1] - prm[k+i])
+                if (w == 0f) continue
+                l2 += w * response(k + 11)
+                av += w * response(k + 18)
+                bv += w * response(k + 25)
+                if (z == 1) {
+                    val extra = base + 3 + 3*32
+                    compress = prm[extra + 21] * w.coerceAtMost(1f)
+                    l2 += w * middle(extra)
+                    av += w * middle(extra + 7)
+                    bv += w * middle(extra + 14)
+                }
             }
-            if (dL != 0f) l2 += w * dL
+        } else {
+            val half = 4f + prm[base] * 0.24f
+            val level = l2 + prm[base + 1] * 0.20f
+            val s = smoothZone((33f + half - level) / (2f * half))
+            val h = smoothZone((level - 67f + half) / (2f * half))
+            for (z in 0..2) {
+                val k = base + 3 + z * 3
+                val w = when (z) { 0 -> s; 1 -> 1f - s - h; else -> h }
+                av += w * prm[k]
+                bv += w * prm[k + 1]
+                l2 += w * prm[k + 2]
+            }
+        }
+        // 仅对超出 sRGB 安全范围的分级结果缩短位移，保留混色器的起点。
+        if (calibrated && !gradingInGamut(l2, av, bv)) {
+            val anchorL = startL + compress * (l2 - startL)
+            val anchorA = startA * (1f - compress)
+            val anchorB = startB * (1f - compress)
+            val dl = l2 - anchorL
+            val da = av - anchorA
+            val db = bv - anchorB
+            var scale = 0f
+            var step = 0.5f
+            repeat(6) {
+                val t = scale + step
+                if (gradingInGamut(anchorL + t*dl, anchorA + t*da, anchorB + t*db)) scale = t
+                step *= 0.5f
+            }
+            l2 = if (scale > 0f) anchorL + scale*dl else startL
+            av = if (scale > 0f) anchorA + scale*da else startA
+            bv = if (scale > 0f) anchorB + scale*db else startB
         }
     }
     return Triple(l2, av, bv)
 }
 
-private const val kPiCompat = 3.14159265358979f
-private fun atan2Compat(y: Float, x: Float): Float =
-    Math.atan2(y.toDouble(), x.toDouble()).toFloat()
-private fun cosCompat(v: Float): Float = Math.cos(v.toDouble()).toFloat()
-private fun sinCompat(v: Float): Float = Math.sin(v.toDouble()).toFloat()
-private fun sqrtCompat(v: Float): Float = Math.sqrt(v.toDouble()).toFloat()
+private fun gradingInGamut(l: Float, a: Float, b: Float): Boolean {
+    fun inv(t: Float) = if (t > 6f/29f) t*t*t else (t - 4f/29f) * (108f/841f)
+    val fy = (l + 16f) / 116f
+    val x = 0.95047f * inv(fy + a / 500f)
+    val y = inv(fy)
+    val z = 1.08883f * inv(fy - b / 200f)
+    fun inside(c: Float) = c >= 0.0007f && c <= 0.983f
+    return inside(3.2404542f*x - 1.5371385f*y - 0.4985314f*z) &&
+        inside(-0.969266f*x + 1.8760108f*y + 0.041556f*z) &&
+        inside(0.0556434f*x - 0.2040259f*y + 1.0572252f*z)
+}
+
+private fun smoothZone(x: Float): Float {
+    val t = x.coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}

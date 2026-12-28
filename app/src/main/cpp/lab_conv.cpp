@@ -126,6 +126,23 @@ void rgbToLab(const float* rgb, float* out, std::size_t n) {
     }
 }
 
+void mixGlobalLightness(const float* global, const float* fused, const float* skin,
+                        float* lab, std::size_t n) {
+    for (std::size_t p = 0; p < n; ++p) {
+        const auto i = p * 3;
+        float l = lab[i];
+        // 相同 RGB 可复用 L，但仍要执行原来的浮点加权，避免舍入变化。
+        if (global[i] != fused[i] || global[i+1] != fused[i+1] || global[i+2] != fused[i+2]) {
+            const float lr = srgbToLinear(clamp01(global[i]));
+            const float lg = srgbToLinear(clamp01(global[i+1]));
+            const float lb = srgbToLinear(clamp01(global[i+2]));
+            const float y = lr * kM_RGB2XYZ[3] + lg * kM_RGB2XYZ[4] + lb * kM_RGB2XYZ[5];
+            l = 116.0f * fCie(y / kWhite[1]) - 16.0f;
+        }
+        lab[i] = l * (1.0f - skin[p]) + lab[i] * skin[p];
+    }
+}
+
 void labToRgb(const float* lab, float* out, std::size_t n) {
     for (std::size_t p = 0; p < n; ++p) {
         const float L = lab[3 * p];

@@ -14,9 +14,9 @@ android {
         applicationId = "com.colortrace.poc"
         minSdk = 26
         targetSdk = 34
-        // 公开版 v1.1，覆盖升级时保持 applicationId 和签名一致
-        versionCode = 4
-        versionName = "1.1"
+        // 公开版 v1.2 开发基线，覆盖升级时保持 applicationId 和签名一致
+        versionCode = 5
+        versionName = "1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // native 热循环（src/main/cpp）：LAB 转换的逐位等价移植，见 engine/NativeLab.kt
@@ -51,7 +51,7 @@ android {
     }
 
     sourceSets {
-        // ONNX 模型（仓库根 .models/，随独立仓库分发）打包进 APK——
+        // ONNX 和 TFLite 模型（仓库根 .models/，三个 ONNX 随仓库分发，Face Mesh 单独准备）打包进 APK——
         // P0/P1 对拍测试与 P2 主应用共用同一份资产；
         // 金标 JSON 在 src/androidTest/assets/goldens/
         getByName("androidTest") {
@@ -74,6 +74,7 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+    testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.1")
 }

@@ -93,4 +93,6 @@ data class Np3Recipe(
     val colorBlender: Np3ColorBlender = Np3ColorBlender(),
     val colorGrading: Np3ColorGrading = Np3ColorGrading(),
     val toneCurve: Np3ToneCurve? = null,
+    /** 无版本的旧 JSON 沿用原始分级响应。新 NP3 使用 NX 色卡标定。 */
+    val gradingVersion: Int = 2,
 )

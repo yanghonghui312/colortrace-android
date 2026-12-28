@@ -17,6 +17,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import com.colortrace.engine.DetectedFace
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -49,6 +52,8 @@ fun CompareCanvas(
     after: ImageBitmap?,
     modifier: Modifier = Modifier,
     overlay: ImageBitmap? = null,
+    skinOverlay: ImageBitmap? = null,
+    faces: List<DetectedFace> = emptyList(),
     onTap: (() -> Unit)? = null,
 ) {
     var mode by remember { mutableIntStateOf(0) }   // 0=分割 1=只看原图 2=只看结果
@@ -179,6 +184,10 @@ fun CompareCanvas(
             }
         }
 
+        if (skinOverlay != null) drawImage(skinOverlay, dstOffset = dstOff, dstSize = dstSize,
+            filterQuality = androidx.compose.ui.graphics.FilterQuality.Low)
+        if (faces.isNotEmpty()) drawFaces(faces, dstOff, dstSize)
+
         // 分割线 + 圆钮手柄
         if (mode == 0) {
             val x = ox + dw * drawnFraction()
@@ -197,6 +206,30 @@ fun CompareCanvas(
             }
             arrow(-1f)
             arrow(1f)
+        }
+    }
+}
+
+/** 与 drawImage 共用取整后的目标矩形，左右对比两侧均显示。 */
+internal fun DrawScope.drawFaces(faces: List<DetectedFace>, origin: IntOffset, extent: IntSize) {
+    val x = origin.x.toFloat()
+    val y = origin.y.toFloat()
+    val w = extent.width.toFloat()
+    val h = extent.height.toFloat()
+    val amber = Color(0xFFFFD54F)
+    val outline = Color(0xB0000000)
+    clipRect(x, y, x + w, y + h) {
+        for (face in faces) {
+            val corner = Offset(x + w * face.left, y + h * face.top)
+            val box = Size(w * (face.right - face.left), h * (face.bottom - face.top))
+            drawRect(outline, corner, box, style = Stroke(2.dp.toPx()))
+            drawRect(amber, corner, box, style = Stroke(1.dp.toPx()))
+            val radius = (box.width * 0.035f).coerceIn(1.dp.toPx(), 2.5.dp.toPx())
+            for (p in face.points) {
+                val center = Offset(x + w * p.x, y + h * p.y)
+                drawCircle(outline, radius + 0.8.dp.toPx(), center)
+                drawCircle(amber, radius, center)
+            }
         }
     }
 }

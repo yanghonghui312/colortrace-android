@@ -3,6 +3,8 @@
 package com.colortrace.poc.ui
 
 import android.graphics.Bitmap
+import com.colortrace.engine.FilmLayer
+import com.colortrace.engine.GrainLevels
 import com.colortrace.engine.np3.Np3Recipe
 import com.colortrace.engine.np3.Np3ToneCurvePoint
 import androidx.compose.animation.AnimatedContent
@@ -107,6 +109,14 @@ fun EditScreen(
     before: ImageBitmap?,
     after: ImageBitmap?,
     overlay: ImageBitmap?,
+    skinOverlay: ImageBitmap?,
+    skinEnabled: Boolean,
+    skinStatus: String?,
+    onSkinEnabled: (Boolean) -> Unit,
+    faces: List<com.colortrace.engine.DetectedFace>,
+    showFaces: Boolean,
+    faceStatus: String?,
+    onShowFaces: (Boolean) -> Unit,
     busy: Boolean,
     controlsLocked: Boolean = false,
     busyText: String,
@@ -131,7 +141,10 @@ fun EditScreen(
     onDevelopToggle: (Boolean) -> Unit,
     onDevelopValue: (String, Float) -> Unit,
     filmValues: Map<String, Float>,
-    onFilmValue: (String, Float) -> Unit,
+    onFilmChange: (Map<String, Float>) -> Unit,
+    grainSize: ExportSize,
+    onGrainSize: (ExportSize) -> Unit,
+    onGrainProof: () -> Unit,
     /** 云创参数面板（M12e）：np3 会话下显示；改 recipe → Effect B 重渲（零新数学）。 */
     isNp3: Boolean,
     np3Recipe: Np3Recipe?,
@@ -446,6 +459,8 @@ fun EditScreen(
                         scaleY = sc
                     }) {
                         CompareCanvas(before, after, Modifier.fillMaxSize(), overlay = overlay,
+                                      skinOverlay = skinOverlay,
+                                      faces = faces,
                                       onTap = { immersive = !immersive })
                     }
                 }
@@ -647,6 +662,10 @@ fun EditScreen(
                             // ---- 精修页（M12e+ 整合：develop + 云创统一面板，
                             //      键位按会话路由——见 AdjustPanel 文件头注）----
                             AdjustPanel(
+                                portraitContent = {
+                                    PortraitControls(showFaces, faceStatus, onShowFaces,
+                                        skinEnabled, skinStatus, onSkinEnabled, before != null && !controlsLocked)
+                                },
                                 isNp3 = isNp3,
                                 busy = busy,
                                 controlsLocked = controlsLocked,
@@ -672,7 +691,11 @@ fun EditScreen(
                                 values = filmValues,
                                 busy = busy,
                                 controlsLocked = controlsLocked,
-                                onValue = onFilmValue,
+                                onChange = onFilmChange,
+                                grainSize = grainSize,
+                                onGrainSize = onGrainSize,
+                                onProof = onGrainProof,
+                                canProof = canSave,
                                 onFinished = onHistoryCheckpoint,
                                 onDismiss = { panelPage = 0 },
                             )
@@ -1108,9 +1131,14 @@ private fun rgbHistogram(bmp: Bitmap, bins: Int = 64): Array<IntArray> {
 @Composable
 private fun FilmPanel(values: Map<String, Float>, busy: Boolean,
                       controlsLocked: Boolean,
-                      onValue: (String, Float) -> Unit,
+                      onChange: (Map<String, Float>) -> Unit,
+                      grainSize: ExportSize,
+                      onGrainSize: (ExportSize) -> Unit,
+                      onProof: () -> Unit,
+                      canProof: Boolean,
                       onFinished: () -> Unit,
                       onDismiss: () -> Unit) {
+    var advanced by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -1151,10 +1179,19 @@ private fun FilmPanel(values: Map<String, Float>, busy: Boolean,
                         checked = on,
                         enabled = !busy,
                         onCheckedChange = {
-                            onValue(onKey, if (it) 1f else 0f); onFinished()
+                            onChange(mapOf(onKey to if (it) 1f else 0f)); onFinished()
                         },
                         modifier = Modifier,
                     )
+                    if (onKey == "grain_on") {
+                        if (!on) return@forEach
+                        GrainControls(values, !controlsLocked, advanced, { advanced = !advanced },
+                            grainSize, onGrainSize, !busy && canProof, onProof) {
+                            onChange(it)
+                            onFinished()
+                        }
+                        if (!advanced) return@forEach
+                    }
                     keys.drop(1).forEach { key ->
                         val spec = com.colortrace.engine.FilmLayer.SPEC_BY_KEY[key]!!
                         val v = values[key] ?: spec.def
@@ -1170,16 +1207,19 @@ private fun FilmPanel(values: Map<String, Float>, busy: Boolean,
                             // 不门 busy（2026-10-12 断触修复，UniSliderRow 同口径）
                             enabled = on && !controlsLocked,
                             resetEnabled = on && !controlsLocked,
-                            onValue = { onValue(key, it) },
+                            onValue = {
+                                onChange(if (onKey == "grain_on")
+                                    mapOf(key to it, GrainLevels.LEVEL to -GrainLevels.last(values).toFloat())
+                                else mapOf(key to it))
+                            },
                             onFinished = onFinished,
                         )
                     }
                 }
                 TextButton(
                     onClick = {
-                        com.colortrace.engine.FilmLayer.DEFAULTS.forEach { (k, v) ->
-                            onValue(k, v)
-                        }
+                        advanced = false
+                        onChange(FilmLayer.DEFAULTS)
                         onFinished()
                     },
                     enabled = !busy,

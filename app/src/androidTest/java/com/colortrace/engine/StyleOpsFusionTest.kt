@@ -8,6 +8,8 @@ import org.opencv.android.OpenCVLoader
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Core
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import com.colortrace.engine.np3.Np3CurveEdit
 import com.colortrace.engine.np3.Np3ToneCurvePoint
 import kotlin.math.abs
@@ -37,6 +39,45 @@ class StyleOpsFusionTest {
         for (i in f.indices) f[i] = rng.nextFloat()
         m.put(0, 0, f)
         return m
+    }
+
+    @Test fun fullAndStripBlursMatchAtOddEdges() {
+        for ((w, h, sigma) in listOf(Triple(907, 1381, 6.0), Triple(2033, 481, 25.0))) {
+            val src = randomMat(w, h, 62L)
+            val reference = Mat()
+            val result = Mat()
+            try {
+                Imgproc.GaussianBlur(src, reference, Size(), sigma)
+                gaussianPass(src, result, sigma)
+                org.junit.Assert.assertEquals(0.0, Core.norm(reference, result, Core.NORM_INF), 0.0)
+            } finally { src.release(); result.release(); reference.release() }
+        }
+    }
+
+    @Test fun sharpenMatchesSplitChannels() {
+        val rgb = randomMat(971, 1103, 79L)
+        val ycc = Mat()
+        val ch = ArrayList<Mat>()
+        val blur = Mat()
+        val detail = Mat()
+        val expected = Mat()
+        val levels = StyleOps.usmsFromSharpen(4f, 2f, 1.5f)
+        try {
+            Imgproc.cvtColor(rgb, ycc, Imgproc.COLOR_RGB2YCrCb)
+            Core.split(ycc, ch)
+            for ((sigma, gain) in levels) {
+                Imgproc.GaussianBlur(ch[0], blur, Size(), sigma)
+                Core.subtract(ch[0], blur, detail)
+                Core.addWeighted(ch[0], 1.0, detail, gain, 0.0, ch[0])
+            }
+            Core.merge(ch, ycc)
+            Imgproc.cvtColor(ycc, expected, Imgproc.COLOR_YCrCb2RGB)
+            StyleOps.usmY(rgb, levels)
+            org.junit.Assert.assertEquals(0.0, Core.norm(expected, rgb, Core.NORM_INF), 0.0)
+        } finally {
+            ch.forEach { it.release() }
+            listOf(rgb, ycc, blur, detail, expected).forEach { it.release() }
+        }
     }
 
     private fun randomCurve(seed: Long): IntArray {

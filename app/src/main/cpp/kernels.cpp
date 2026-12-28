@@ -4,13 +4,14 @@
 // 两个函数都**只写调用方给的 out**，不新建 Java 数组——省掉 Kotlin 侧每段的
 // 若干个大 FloatArray 分配（原来 applyBandMapped 每段要建 5~6 个）。
 //
-// 边界约定：out 必须与所有输入数组不重叠（调用方保证，Kotlin 侧本来也是分开的）。
+// Java 数组版 out 必须与输入不重叠。fuseMat 导出允许复用 mapped。
 
 #include "lab_core.h"
 #include "parallel.h"
 
 #include <jni.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -128,89 +129,105 @@ inline float sqrtF(float v) {
 }
 
 // ---------------------------------------------------------------------------
-// M14c 风格段单像素数学（混色器 + 分级）——np3LabCore 与 developMapLab 的
-// style 段共用的唯一实现（数学单源；语义锚见 np3LabCore 顶部注释：phase0
-// 一次快照、hue≠0 族一律极坐标重写、分级区权重取入口 L 固定/相位重算）。
-// l 为 0~100 制（dL 直接累加）；a/b 引用改写；zonesActive=false 跳过分级块
-// （develop 链快路径——全零分区不进循环）。返回更新后的 l。
+// D65 Lab → linear sRGB. Only probe the gamut, no gamma encoding or extra Mat.
+inline bool gradingInGamut(float l, float a, float b) {
+    const auto inv = [](float t) {
+        return t > 6.f/29.f ? t*t*t : (t - 4.f/29.f) * (108.f/841.f);
+    };
+    const float fy = (l + 16.f) / 116.f;
+    const float x = 0.95047f * inv(fy + a / 500.f);
+    const float y = inv(fy);
+    const float z = 1.08883f * inv(fy - b / 200.f);
+    const auto inside = [](float c) { return c >= 0.0007f && c <= 0.983f; };
+    return inside(3.2404542f*x - 1.5371385f*y - 0.4985314f*z) &&
+           inside(-0.969266f*x + 1.8760108f*y + 0.041556f*z) &&
+           inside(0.0556434f*x - 0.2040259f*y + 1.0572252f*z);
+}
+
+// NP3 与追色精修共用。参数由 StyleOps 编译，Kotlin 对照实现见 applyStyleSegment。
 inline float np3LabStyleOne(float l, float& av, float& bv,
                             const float* fam, std::size_t famCount,
                             float blending, float balance,
-                            const float* zones, bool zonesActive) {
-    const float kPi = 3.14159265358979f;
-    const float kTwoPi = 2.0f * kPi;
-    const float kSpan = kPi / 3.0f;           // ±60° 族宽（familyWeight 同值）
-
-    // ---- 混色器 ----
-    if (famCount > 0) {
-        float phase0 = std::atan2(bv, av);
-        if (phase0 < 0.0f) phase0 += kTwoPi;    // [0,2π)（Core.phase 口径）
+                            const float* zones, bool zonesActive, bool calibrated = false) {
+    constexpr float pi = 3.14159265358979f;
+    if (famCount) {
+        const float phase = std::atan2(bv, av);
+        const float gate = std::min(1.f, (av * av + bv * bv) / 64.f);
+        float rotation = 0.f, gain = 1.f;
         for (std::size_t f = 0; f < famCount; ++f) {
-            const float* fp = fam + f * 5;
-            const float center = fp[0];
-            const float hueRad = fp[1];
-            const float chromaK1 = fp[2];
-            const float dL = fp[3];
-            const bool polar = fp[4] != 0.0f;
-            // familyWeight：ring = π − |π − |phase0−center||，w = 1−ring/span
-            const float absD = std::fabs(phase0 - center);
-            const float t = std::fabs(kPi - absD);
-            float w = 1.0f - (kPi - t) / kSpan;
-            if (w < 0.0f) w = 0.0f;
-            if (w > 1.0f) w = 1.0f;
-            if (polar) {
-                // 角重置语义：极坐标族一律重写（w=0 时角回 phase0——Mat 链同）。
-                // amp 只在极坐标分支需要（chroma 缩放就地做，2026-10-12 移入）。
-                const float amp = std::sqrt(av * av + bv * bv);
-                const float ang = phase0 + w * hueRad;
-                const float amp2 = amp * (1.0f + w * chromaK1);
-                av = amp2 * std::cos(ang);
-                bv = amp2 * std::sin(ang);
-            } else if (chromaK1 != 0.0f) {
-                const float s = 1.0f + w * chromaK1;
-                av *= s;
-                bv *= s;
-            }
-            if (dL != 0.0f) l += w * dL;
+            const float* p = fam + f * 6;
+            float d = phase - p[0];
+            if (d < -pi) d += 2.f * pi;
+            if (d > pi) d -= 2.f * pi;
+            const float w = gate * std::max(0.f, 1.f - std::abs(d) * p[d < 0 ? 1 : 2]);
+            rotation += w * p[3];
+            gain += w * p[4];
+            l += w * p[5];
         }
+        const float cs = std::cos(rotation) * gain, sn = std::sin(rotation) * gain;
+        const float a = av;
+        av = a * cs - bv * sn;
+        bv = a * sn + bv * cs;
     }
-
-    // ---- 分级：区权重取分级入口的 L（固定），每区相位重算 ----
     if (zonesActive) {
-        const float width = 10.0f + blending * 0.40f;
-        const float mid = 50.0f + balance * 0.25f;
-        const float half = width * 0.5f;
-        float tS = (l - (mid - width)) / half;   // zoneWeight descending
-        tS = tS < 0.0f ? 0.0f : (tS > 1.0f ? 1.0f : tS);
-        const float wS2 = (1.0f - tS) * (1.0f - tS);
-        float tH = (l - (mid + half)) / half;    // zoneWeight ascending
-        tH = tH < 0.0f ? 0.0f : (tH > 1.0f ? 1.0f : tH);
-        const float wH2 = tH * tH;
-        float wM = 1.0f - wS2 - wH2;
-        if (wM < 0.0f) wM = 0.0f;
-        for (int z = 0; z < 3; ++z) {
-            const float* zp = zones + z * 4;
-            const float hueRad = zp[0];
-            const float chromaK1 = zp[1];
-            const float dL = zp[2];
-            const bool polar = zp[3] != 0.0f;
-            const float w = (z == 0) ? wS2 : ((z == 1) ? wM : wH2);
-            if (polar) {
-                // 每区相位**重算**（当前 a/b）——Mat 链 applyGradingZone 同。
-                // amp 只在极坐标分支需要（2026-10-12 移入）。
-                const float amp = std::sqrt(av * av + bv * bv);
-                float ang = std::atan2(bv, av);
-                if (ang < 0.0f) ang += kTwoPi;
-                ang += w * hueRad;
-                const float amp2 = amp * (1.0f + w * chromaK1);
-                av = amp2 * std::cos(ang);
-                bv = amp2 * std::sin(ang);
-            } else if (chromaK1 != 0.0f) {
-                const float s = 1.0f + w * chromaK1;
-                av *= s;
-                bv *= s;
+        const float l0 = l, a0 = av, b0 = bv;
+        float compress = 0.f;
+        if (calibrated) {
+            // Bound the lookup even when an upstream value is NaN.
+            const float x = std::min(10.f, std::max(0.f, l * 0.1f));
+            const int i = std::min(static_cast<int>(x), 9);
+            const float a = av / 80.f, b = bv / 80.f, y = (l - 50.f) / 50.f;
+            const auto response = [=](const float* p) {
+                return p[0] + a*p[1] + b*p[2] + a*b*p[3] + a*a*p[4] + b*b*p[5] + y*p[6];
+            };
+            const auto middle = [=](const float* p) {
+                return a*y*p[0] + b*y*p[1] + y*y*p[2] + a*a*a*p[3] +
+                       b*b*b*p[4] + a*a*b*p[5] + b*b*a*p[6];
+            };
+            for (int z = 0; z < 3; ++z) {
+                const float* p = zones + z * 32;
+                const float w = p[i] + (x - i) * (p[i+1] - p[i]);
+                if (w == 0.f) continue;
+                l += w * response(p + 11);
+                av += w * response(p + 18);
+                bv += w * response(p + 25);
+                if (z == 1) {
+                    const float* extra = zones + 3 * 32;
+                    compress = extra[21] * std::min(w, 1.f);
+                    l += w * middle(extra);
+                    av += w * middle(extra + 7);
+                    bv += w * middle(extra + 14);
+                }
             }
-            if (dL != 0.0f) l += w * dL;
+        } else {
+            const float half = 4.f + blending * 0.24f;
+            const float level = l + balance * 0.20f;
+            const auto smoothZone = [](float x) {
+                const float t = std::clamp(x, 0.f, 1.f);
+                return t * t * (3.f - 2.f * t);
+            };
+            const float s = smoothZone((33.f + half - level) / (2.f * half));
+            const float h = smoothZone((level - 67.f + half) / (2.f * half));
+            for (int z = 0; z < 3; ++z) {
+                const float* p = zones + z * 3;
+                const float w = z == 0 ? s : (z == 1 ? 1.f - s - h : h);
+                av += w * p[0];
+                bv += w * p[1];
+                l += w * p[2];
+            }
+        }
+        if (calibrated && !gradingInGamut(l, av, bv)) {
+            const float anchorL = l0 + compress * (l - l0);
+            const float anchorA = a0 * (1.f - compress), anchorB = b0 * (1.f - compress);
+            const float dl = l - anchorL, da = av - anchorA, db = bv - anchorB;
+            float scale = 0.f;
+            for (float step = 0.5f; step >= 1.f/64.f; step *= 0.5f) {
+                const float t = scale + step;
+                if (gradingInGamut(anchorL + t*dl, anchorA + t*da, anchorB + t*db)) scale = t;
+            }
+            l = scale > 0.f ? anchorL + scale*dl : l0;
+            av = scale > 0.f ? anchorA + scale*da : a0;
+            bv = scale > 0.f ? anchorB + scale*db : b0;
         }
     }
     return l;
@@ -271,7 +288,7 @@ void developMapLab(float* lab, const float* p, std::size_t n, std::size_t prmLen
     }
 
     // ---- M14c 风格段（可变长尾段：17 = legacy 纯 develop；更长 = 尾接
-    //      [famCount][fam×5][blending][balance][zonesActive][zones×4]，格式同
+    //      [famCount][fam×6][blending][balance][zonesActive][zones×3]，格式同
     //      StyleOps.buildStyleParams / np3LabCore prm）。长度不符 = 接线 bug，
     //      throw 交由 JNI catch 回退 Kotlin 参考实现（可失败点全在改写前）。 ----
     bool styleOn = false;
@@ -284,15 +301,15 @@ void developMapLab(float* lab, const float* p, std::size_t n, std::size_t prmLen
     if (prmLen > 17) {
         const std::size_t famCount = static_cast<std::size_t>(p[17]);
         if (famCount > 8) throw std::invalid_argument("develop style famCount > 8");
-        const std::size_t need = 17 + 1 + famCount * 5 + 2 + 1 + 3 * 4;
+        const std::size_t need = 17 + 1 + famCount * 6 + 2 + 1 + 3 * 3;
         if (prmLen != need) throw std::invalid_argument("develop style prm length");
         styleOn = true;
         styleFamCount = famCount;
         styleFam = p + 18;
-        styleBlending = p[18 + famCount * 5];
-        styleBalance = p[19 + famCount * 5];
-        styleZonesOn = p[20 + famCount * 5] != 0.0f;
-        styleZones = p + 21 + famCount * 5;
+        styleBlending = p[18 + famCount * 6];
+        styleBalance = p[19 + famCount * 6];
+        styleZonesOn = p[20 + famCount * 6] != 0.0f;
+        styleZones = p + 21 + famCount * 6;
     }
 
     for (std::size_t i = 0; i < n; ++i) {
@@ -813,11 +830,10 @@ void fuseBandRange(const float* rgb, const float* mapped, const float* wSkin,
     wSkin += begin; wHair += begin; wCloth += begin; wBg += begin;
 
     std::vector<float>& buf = scratch();    // thread_local ⇒ 并行区间互不踩
-    buf.resize(n3 * 4);                 // [globalS][fused][labRef][labOut]
+    buf.resize(n3 * 3);                 // [globalS][fused][labOut]
     float* pGlobal = buf.data();
     float* fused = pGlobal + n3;
-    float* labRef = fused + n3;
-    float* labOut = labRef + n3;
+    float* labOut = fused + n3;
 
     // withStrength：同 EncoderEngine.withStrength（<=0 原图、>=1 映射、之间线性混合）
     const float* globalS;
@@ -835,7 +851,7 @@ void fuseBandRange(const float* rgb, const float* mapped, const float* wSkin,
     }
 
     if (protect <= 0.0f) {              // 桌面/Kotlin 同：直接返回全局结果
-        std::memcpy(out, globalS, n3 * sizeof(float));
+        if (out != globalS) std::memcpy(out, globalS, n3 * sizeof(float));
         return;
     }
 
@@ -880,13 +896,8 @@ void fuseBandRange(const float* rgb, const float* mapped, const float* wSkin,
     }
 
     // 亮度策略 global：融合结果只留 a/b，L 取全局映射（皮肤区排除在替换外）
-    ct::rgbToLab(globalS, labRef, n);
     ct::rgbToLab(fused, labOut, n);
-    for (std::size_t p = 0; p < n; ++p) {
-        const float lw = wSkin[p];
-        const std::size_t i = 3 * p;
-        labOut[i] = labRef[i] * (1.0f - lw) + labOut[i] * lw;
-    }
+    ct::mixGlobalLightness(globalS, fused, wSkin, labOut, n);
     ct::labToRgb(labOut, out, n);
 }
 
@@ -896,8 +907,10 @@ void fuseBandCore(const float* rgb, const float* mapped, const float* wSkin,
                   const float* wHair, const float* wCloth, const float* wBg,
                   float protect, float strength, float* out, std::size_t n) {
     ct::parallelFor(n, 32768, [&](std::size_t b, std::size_t e) {
-        fuseBandRange(rgb, mapped, wSkin, wHair, wCloth, wBg,
-                      protect, strength, out, b, e);
+        // 每个子块读完才写回，允许导出复用 mapped。限制线程本地暂存为 144 KiB。
+        for (auto i = b; i < e; i += 4096)
+            fuseBandRange(rgb, mapped, wSkin, wHair, wCloth, wBg,
+                          protect, strength, out, i, std::min(i + 4096, e));
     });
 }
 
@@ -1126,6 +1139,23 @@ Java_com_colortrace_engine_NativeKernels_lutApply(JNIEnv* env, jobject /* this *
         env->ReleasePrimitiveArrayCritical(jtable, table, JNI_ABORT);
         return ok ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_colortrace_engine_NativeKernels_fuseMat(
+        JNIEnv*, jobject, jlong rgb, jlong mapped, jlong skin, jlong hair,
+        jlong cloth, jlong bg, jlong dest, jint count, jfloat protect, jfloat strength) {
+    if (!rgb || !mapped || !skin || !hair || !cloth || !bg || !dest || count <= 0)
+        return JNI_FALSE;
+    auto ptr = [](jlong p) { return reinterpret_cast<float*>(static_cast<intptr_t>(p)); };
+    try {
+        fuseBandCore(ptr(rgb), ptr(mapped), ptr(skin), ptr(hair), ptr(cloth), ptr(bg),
+                     protect, strength, ptr(dest), count);
+        return JNI_TRUE;
+    } catch (...) {
+        // 导出可能已覆盖部分 mapped，调用方必须终止本次导出。
         return JNI_FALSE;
     }
 }
@@ -1550,69 +1580,51 @@ Java_com_colortrace_engine_NativeKernels_chromaAnchor(
 }
 
 // ---------------------------------------------------------------------------
-// NP3 lab 阶段单趟内核（2026-10-11 性能轮正解）：混色器 + 分级的全部 Mat 链
-// （8 族 familyWeight + 极坐标重写 + 分区权重 + 分区极坐标，20MP 真机
-// 5.5~6.6s ≈80%）合成一趟逐像素循环。输入 = split 后的 L/a/b 三个 CV_32FC1
-// 通道（Mat.dataAddr 直传，零 Java 拷贝——2026-10-11 OOM 教训），就地改写。
-//
-// 语义锚（与 Np3Renderer Mat 链逐式对齐，对拍 = u8 ≤1/255，浮点路径不同无法逐位）：
-//   - blender：phase0 = **一次快照**（Core.phase 口径 [0,2π)），族按声明序应用；
-//     hue≠0 的族**一律极坐标重写**（amp 取当前 a/b、角 = phase0 + w·hueRad——
-//     即使 w=0 也重置角度，这是 Mat 链的实际行为，不能跳过）；
-//     hue==0 && chroma≠0 的族就地缩放（角度不动）；
-//   - brightness：L += w·dL（顺序累加）；
-//   - grading：区权重取**分级入口**的 L（区应用期间固定，与 Mat 链一次性
-//     预计算 wS/wH/wM 同口径），每区相位**重算**（当前 a/b——与 blender 的
-//     快照相位不同，Mat 链本就如此）。
-// prm 打包（Np3Renderer.buildLabKernelParams）：
-//   [0] famCount；随后 famCount×5 = [centerRad, hueRadPerW, chromaK1PerW,
-//       dLPerW, polarFlag]；随后 [blending, balance]；随后 3 区 ×
-//       [hueRadPerW, chromaK1PerW, dLPerW, polarFlag]（shadows/midTone/highlights）。
-void np3LabCore(float* L, float* a, float* b, std::size_t n,
-                const float* prm, std::size_t prmLen) {
-    const std::size_t famCount = static_cast<std::size_t>(prm[0]);
-    const std::size_t need = 1 + famCount * 5 + 2 + 3 * 4;
-    if (prmLen < need) throw std::invalid_argument("np3Lab prm too short");
-    const float* fam = prm + 1;
-    const float blending = prm[1 + famCount * 5];
-    const float balance = prm[2 + famCount * 5];
-    const float* zones = prm + 3 + famCount * 5;
-
-    // 像素间独立 ⇒ 按区间并行；单像素内累加序与 Mat 链逐式一致。
-    // M14c：循环体抽为 np3LabStyleOne（与 developMapLab style 段共用同一实现）。
-    ct::parallelFor(n, 16384, [&](std::size_t beg, std::size_t end) {
-    for (std::size_t p = beg; p < end; ++p) {
-        L[p] = np3LabStyleOne(L[p], a[p], b[p],
-                              fam, famCount, blending, balance, zones, true);
+// 交错 Lab 直接就地处理。参数复制到栈上，避免在多线程渲染期间固定 Java 数组。
+JNIEXPORT jboolean JNICALL
+Java_com_colortrace_engine_NativeKernels_np3LabMat(
+        JNIEnv* env, jobject, jlong addr, jint n, jfloatArray params) {
+    if (!addr || n <= 0 || !params) return JNI_FALSE;
+    const jsize length = env->GetArrayLength(params);
+    constexpr int calibratedLength = 4 + 3 * 32 + 22;
+    float prm[calibratedLength + 8 * 6];
+    const bool extended = length >= calibratedLength;
+    const int extra = length - (extended ? calibratedLength : 13);
+    if (extra < 0 || extra > 8 * 6 || extra % 6 != 0) return JNI_FALSE;
+    env->GetFloatArrayRegion(params, 0, length, prm);
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    const int count = extra / 6;
+    if (prm[0] != count) return JNI_FALSE;
+    auto* lab = reinterpret_cast<float*>(static_cast<intptr_t>(addr));
+    const float* grading = prm + 1 + count * 6;
+    if (grading[2] != 0.f && grading[2] != (extended ? 2.f : 1.f)) return JNI_FALSE;
+    try {
+        ct::parallelFor(n, 16384, [&](std::size_t beg, std::size_t end) {
+            for (std::size_t i = beg; i < end; ++i) {
+                float* px = lab + 3 * i;
+                px[0] = np3LabStyleOne(px[0], px[1], px[2], prm + 1, count,
+                                       grading[0], grading[1], grading + 3, grading[2] != 0.f,
+                                       grading[2] == 2.f);
+            }
+        });
+    } catch (...) {
+        // 部分行可能已写入。调用方从尚未修改的 RGB 重新生成 Lab 再回退。
+        return JNI_FALSE;
     }
-    });
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_colortrace_engine_NativeKernels_np3LabApply(
-        JNIEnv* env, jobject /* this */, jlong jlAddr, jlong jaAddr,
-        jlong jbAddr, jint w, jint h, jfloatArray jprm) {
-    if (jlAddr == 0 || jaAddr == 0 || jbAddr == 0 || jprm == nullptr) {
+Java_com_colortrace_engine_NativeKernels_rgbToBgrMat(
+        JNIEnv*, jobject, jlong src, jlong dst, jint n) {
+    if (!src || !dst || src == dst || n <= 0) return JNI_FALSE;
+    try {
+        rgbToBgrU8Core(reinterpret_cast<const float*>(static_cast<intptr_t>(src)),
+                       reinterpret_cast<std::uint8_t*>(static_cast<intptr_t>(dst)), n);
+    } catch (...) {
         return JNI_FALSE;
     }
-    if (w <= 0 || h <= 0) return JNI_FALSE;
-    const jsize prmLen = env->GetArrayLength(jprm);
-    if (prmLen < 1 + 2 + 3 * 4) return JNI_FALSE;   // 0 族 + blending/balance + 3 区
-    auto* prm = static_cast<jfloat*>(env->GetPrimitiveArrayCritical(jprm, nullptr));
-    if (prm == nullptr) return JNI_FALSE;
-    auto* L = reinterpret_cast<jfloat*>(static_cast<intptr_t>(jlAddr));
-    auto* a = reinterpret_cast<jfloat*>(static_cast<intptr_t>(jaAddr));
-    auto* b = reinterpret_cast<jfloat*>(static_cast<intptr_t>(jbAddr));
-    bool ok;
-    try {
-        np3LabCore(L, a, b, static_cast<std::size_t>(w) * static_cast<std::size_t>(h),
-                   prm, static_cast<std::size_t>(prmLen));
-        ok = true;
-    } catch (...) {
-        ok = false;                          // 丢弃半成品，Kotlin 回退 Mat 链
-    }
-    env->ReleasePrimitiveArrayCritical(jprm, prm, JNI_ABORT);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    return JNI_TRUE;
 }
 
 // ---------------------------------------------------------------------------
