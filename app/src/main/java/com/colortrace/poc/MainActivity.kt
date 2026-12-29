@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.colortrace.tether.AutoExport.queue(this).recover()
         enableEdgeToEdge()
         handleUsbIntent(intent)
         setContent {
@@ -143,7 +144,7 @@ private data class PhotoItem(val uri: Uri, val thumb: Bitmap)
 /** 载入/切换会话时的保护档收敛：分区档强制 REGION（预设本色，及其恒走分区语义）；
  *  云创会话三档皆可用（M12f：mask 在 NP3 阶段后按像素融合，与追色档位语义对称）；
  *  不支持 REGION 的档（plain 统计）从 REGION 回落到 OFF（不静默降级）。 */
-private fun adoptProtect(s: Session, current: ProtectMode): ProtectMode = when {
+internal fun adoptProtect(s: Session, current: ProtectMode): ProtectMode = when {
     s.isRegion -> ProtectMode.REGION
     s.methodKind == "np3" -> current
     current == ProtectMode.REGION && s.methodId != "encoder" -> ProtectMode.OFF
@@ -859,7 +860,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     // ---- 联机拍摄（M11）：相机新片自动入列 ----
     // TetherService 后台下载完成 → FileProvider uri → 去重后 append 进照片列表；
     // 「拍完自动打开」开关开着就直接激活（Effect A/B 按当前会话出图 = 自动套用）。
-    // 联机照片只在内存列表（photos 本不进会话快照），FileProvider uri 无需持久权限。
+    // 收图服务独立保存联机记录，冷启动无需重放旧的下载事件。
     val tetherState by TetherBus.state.collectAsState()
     val tetherAutoOpen by TetherBus.autoOpen.collectAsState()
     // 机型（多机型 A 层）：联机页的菜单路径/默认 IP/断线文案按它分派
@@ -883,44 +884,14 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
         lastTetherInSession = inSession
     }
     LaunchedEffect(Unit) {
-        TetherBus.downloads.collect { df ->
-            val file = df.file
-            val uri = runCatching {
-                FileProvider.getUriForFile(
-                    context, "com.colortrace.poc.fileprovider", file)
-            }.getOrElse {
-                DebugLog.e("tether| FileProvider uri 构建失败 ${file.name}", it)
-                say("收到的联机照片无法加入，请在联机页重试", MessageLevel.Error)
-                return@collect
-            }
-            if (photos.any { it.uri == uri }) return@collect
-            val token = operations.begin(UiOperations.Kind.Decode, "正在加入联机照片…")
-            try {
-                val thumb = withContext(Dispatchers.IO) {
-                    repo.decodeCapped(uri, EngineRepository.THUMB_MAX)
-                }
-                photos = photos + PhotoItem(uri, thumb)
-                // 连拍排队提示（2026-10-14 二修文案）：传输是串行的（5~8s/张），
-                // 只报"收到 X"会让用户以为传完了——余量一起给
-                say("联机收到 ${file.name}" +
-                        if (df.pending > 0) "（还有 ${df.pending} 张待传）" else "")
-                DebugLog.i("tether| 照片入列 ${file.name}（共 ${photos.size} 张）")
-                if (TetherBus.autoOpen.value) {
-                    activeIndex = photos.lastIndex
-                    showTether = false
-                    showEdit = true
-                }
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                DebugLog.e("tether| 缩略图解码失败 ${file.name}（该项已跳过）", e)
-                say("收到的联机照片无法读取，未加入编辑列表", MessageLevel.Error)
-            } finally {
-                operations.finish(token)
+        com.colortrace.tether.AutoExport.results.collect { result ->
+            when {
+                !result.saved -> say("自动出片失败，请从原片手动导出", MessageLevel.Error)
+                result.warning != null -> say("成品已保存，" + result.warning, MessageLevel.Warning)
+                else -> say("已用「" + result.name + "」自动保存成品", MessageLevel.Success)
             }
         }
     }
-
     // 当前 URI 不变就复用预览；退到欢迎页或后台时暂停 UI 计算。
     var decodedUri by remember { mutableStateOf<Uri?>(null) }
     var originalPixels by remember { mutableStateOf(0 to 0) }
@@ -1220,26 +1191,20 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
         val s = session ?: return
         if (operations.has(UiOperations.Kind.Save) || operations.changingSource || BatchBus.state.value?.running == true) return
         val request = SaveRequest.capture(s, item.uri, size, currentAdjustments())
+        val captureBase = item.uri.takeIf { it.authority == "com.colortrace.poc.fileprovider" }
+            ?.lastPathSegment?.takeIf { it.endsWith("_原片.jpg") }?.removeSuffix("_原片.jpg")
+        val captureStyle = sessionSourceName?.removePrefix("NP3 · ")?.takeIf { sessionPresetId != null }
+            ?: if (request.adjustments.np3 != null) request.adjustments.np3.name else "精修"
         val capturedMasks = smoothMasks?.takeIf { decodedUri == request.uri }
         val token = operations.begin(UiOperations.Kind.Save, "正在读取照片…")
         status = null
         scope.launch {
-            var full: Bitmap? = null
             try {
                 val p = request.adjustments
-                val smoothing = capturedMasks?.let { SkinSmoothing(it, SkinSmoothing.amount(p.develop)) }
-                    ?: withContext(engineDispatcher) { repo.exportSmoothing(request.uri, p.develop) }
-                withContext(Dispatchers.IO) { full = repo.decodeForExport(request.uri, request.size.shortSide) }
-                val ex = withContext(engineDispatcher) {
-                    TiledPipeline(request.session.model, repo.selfieNet).processToJpeg(
-                        full!!, p.mode, p.strength, p.develop, p.protectStrength,
-                        film = com.colortrace.engine.FilmLayer.normalize(p.filmValues),
-                        np3 = p.np3, np3Strength = p.strength, devCurve = p.activeCurve,
-                        smoothing = smoothing) { d, n ->
-                        scope.launch(Dispatchers.Main.immediate) {
-                            operations.progress(token, (if (inspect) "正在生成局部预览 " else "正在导出 ") +
-                                "${if (n > 0) d * 100 / n else 0}%")
-                        }
+                val (ex, notice) = renderPhoto(repo, request, capturedMasks) { d, n ->
+                    scope.launch(Dispatchers.Main.immediate) {
+                        operations.progress(token, (if (inspect) "正在生成局部预览 " else "正在导出 ") +
+                            "${if (n > 0) d * 100 / n else 0}%")
                     }
                 }
                 if (inspect) {
@@ -1250,13 +1215,16 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                     return@launch
                 }
                 val saved = withContext(Dispatchers.IO) {
-                    repo.saveJpegBytes(ex.bytes, "colortrace_${System.currentTimeMillis()}")
+                    val title = captureBase?.let {
+                        com.colortrace.tether.CaptureNames.availableOutput(context, it, captureStyle)
+                    } ?: "colortrace_${System.currentTimeMillis()}"
+                    repo.saveJpegBytes(ex.bytes, title)
                 } ?: throw IllegalStateException("无法创建输出文件")
                 var message = if (saved.second) "已保存到相册（${ex.w}×${ex.h}）"
                     else "已保存到应用目录（${ex.w}×${ex.h}）"
                 if (!ex.filmApplied) message += "；胶片效果应用失败，详见运行日志"
-                smoothing?.notice?.let { message += "；$it" }
-                say(message, if (ex.filmApplied && smoothing?.notice == null) MessageLevel.Info else MessageLevel.Warning)
+                notice?.let { message += "；$it" }
+                say(message, if (ex.filmApplied && notice == null) MessageLevel.Info else MessageLevel.Warning)
                 DebugLog.i("保存完成 ${ex.w}x${ex.h} 导出=${request.size.label} mode=${p.mode} " +
                     "protect=${p.protectStrength} s=${p.strength} dev=${p.develop != null} 相册=${saved.second}")
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -1265,7 +1233,6 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                 DebugLog.e("保存失败", e)
                 say(if (inspect) "局部预览生成失败，请重试" else "保存失败，请重试或检查存储空间", MessageLevel.Error)
             } finally {
-                full?.takeUnless { it.isRecycled }?.recycle()
                 operations.finish(token)
             }
         }
@@ -1416,9 +1383,22 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     // 写：来源 + 照片条 + 全部参数，防抖落盘（见下方 Effect）。
     // 读：**不在启动路径上重建**——refit 与首次选图同价（1~2s），压在冷启动里
     //     等于每次打开都白付一次；改为欢迎屏一张卡片，用户点一下才重建。
+    var tetherId by remember { mutableStateOf<String?>(null) }
+    var received by remember { mutableStateOf(0L) }
+    var otherSnapshot by remember { mutableStateOf<SessionSnapshotStore.Snapshot?>(null) }
     var resumeSnapshot by remember { mutableStateOf<SessionSnapshotStore.Snapshot?>(null) }
-    LaunchedEffect(Unit) {
-        resumeSnapshot = withContext(Dispatchers.IO) { SessionSnapshotStore.load(context) }
+    LaunchedEffect(showEdit, showTether, tetherId) {
+        if (!showEdit && !showTether) {
+            val inMemory = session != null
+            val current = tetherId
+            val (latest, other) = withContext(Dispatchers.IO) {
+                val last = SessionSnapshotStore.latest(context)
+                val tether = if (inMemory) current != null else last?.tetherId != null
+                last to SessionSnapshotStore.load(context, !tether)
+            }
+            resumeSnapshot = latest
+            otherSnapshot = other
+        }
     }
 
     /** 库条目的全部档（methodId → 预设 JSON），与 [applyLibraryEntry] 同一构造——
@@ -1426,41 +1406,48 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     suspend fun variantsOfEntry(id: String?): Map<String, String> =
         SessionRestore.variantsOf(context, id)
 
+    suspend fun restoreSnapshot(snap: SessionSnapshotStore.Snapshot, open: Boolean): SessionRestore.Result {
+        val r = SessionRestore.rebuild(repo, context, snap, Dispatchers.IO, engineDispatcher)
+        val thumb = withContext(Dispatchers.IO) { r.presetId?.let { PresetStore.thumbBitmap(context, it) } }
+        androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+            session = r.session
+            sessionSampleUri = r.sampleUri
+            sessionPresetJson = r.presetJson
+            sessionPresetId = r.presetId
+            sessionSourceName = r.presetName
+            sampleThumbPng = r.sampleThumbPng
+            presetThumbBmp = thumb?.asImageBitmap()
+            protect = runCatching { ProtectMode.valueOf(snap.protect) }.getOrDefault(ProtectMode.OFF)
+            if (protect == ProtectMode.REGION && !supportsRegion(r.session)) protect = ProtectMode.OFF
+            strength = snap.strength
+            protectStrength = snap.protectStrength
+            developEnabled = snap.developEnabled
+            devValues = com.colortrace.engine.DevelopSpec.clamp(snap.devValues)
+            filmValues = com.colortrace.engine.FilmLayer.normalize(snap.filmValues)
+            np3Recipe = r.np3Recipe
+            np3RecipeBase = r.np3Base ?: r.np3Recipe
+            devCurve = r.devCurve
+            if (r.session.methodId in listOf("encoder", "reinhard", "ot")) fitMethod = r.session.methodId
+            photos = r.photos.map { PhotoItem(it.first, it.second) }
+            activeIndex = r.activeIndex
+            tetherId = snap.tetherId
+            received = snap.received
+            if (open) showEdit = true
+            resetEditHistory()
+        }
+        return r
+    }
+
     /** 用户点「继续上次编辑」：会话还在内存（只是退回欢迎屏）就直接回编辑页；
      *  否则按快照自举——参考图重解码 + refit，或预设重载（变体档随条目带回）。
      *  重建主体在 [SessionRestore.rebuild]（可被插桩测试直接驱动）。 */
-    fun resumeLastSession() {
-        if (session != null) { showEdit = true; return }
-        val snap = resumeSnapshot ?: return
+    fun resumeLastSession(other: Boolean = false) {
+        if (!other && session != null) { showEdit = true; return }
+        val snap = (if (other) otherSnapshot else resumeSnapshot) ?: return
         val token = beginSource("正在恢复上次编辑…") ?: return
         scope.launch {
             try {
-                val r = SessionRestore.rebuild(repo, context, snap, Dispatchers.IO, engineDispatcher)
-                val thumb = withContext(Dispatchers.IO) { r.presetId?.let { PresetStore.thumbBitmap(context, it) } }
-                androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
-                    session = r.session
-                    sessionSampleUri = r.sampleUri
-                    sessionPresetJson = r.presetJson
-                    sessionPresetId = r.presetId
-                    sessionSourceName = r.presetName
-                    sampleThumbPng = r.sampleThumbPng
-                    presetThumbBmp = thumb?.asImageBitmap()
-                    protect = runCatching { ProtectMode.valueOf(snap.protect) }.getOrDefault(ProtectMode.OFF)
-                    if (protect == ProtectMode.REGION && !supportsRegion(r.session)) protect = ProtectMode.OFF
-                    strength = snap.strength
-                    protectStrength = snap.protectStrength
-                    developEnabled = snap.developEnabled
-                    devValues = com.colortrace.engine.DevelopSpec.clamp(snap.devValues)
-                    filmValues = com.colortrace.engine.FilmLayer.normalize(snap.filmValues)
-                    np3Recipe = r.np3Recipe
-                    np3RecipeBase = r.np3Base ?: r.np3Recipe
-                    devCurve = r.devCurve
-                    if (r.session.methodId in listOf("encoder", "reinhard", "ot")) fitMethod = r.session.methodId
-                    photos = r.photos.map { PhotoItem(it.first, it.second) }
-                    activeIndex = r.activeIndex
-                    showEdit = true
-                    resetEditHistory()
-                }
+                val r = restoreSnapshot(snap, true)
                 say("已恢复上次编辑（${r.photos.size} 张照片" +
                     (if (r.skippedPhotos > 0) "，另跳过 ${r.skippedPhotos} 张不可读原图" else "") + "）",
                     if (r.skippedPhotos > 0) MessageLevel.Warning else MessageLevel.Info)
@@ -1469,6 +1456,62 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
             } catch (e: Exception) {
                 DebugLog.e("恢复上次会话失败（保留快照供重试）", e)
                 say("上次的编辑暂时无法恢复，请重试或重新选择参考图", MessageLevel.Error)
+            } finally {
+                operations.finish(token)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        TetherBus.downloads.collect { df ->
+            val file = df.file
+            val uri = runCatching {
+                FileProvider.getUriForFile(
+                    context, "com.colortrace.poc.fileprovider", file)
+            }.getOrElse {
+                DebugLog.e("tether| FileProvider uri 构建失败 ${file.name}", it)
+                say("收到的联机照片无法加入，请在联机页重试", MessageLevel.Error)
+                return@collect
+            }
+            val snap = df.snapshot
+            if (snap != null && snap.tetherId == tetherId && snap.received <= received) return@collect
+            val token = operations.begin(UiOperations.Kind.Decode, "正在加入联机照片…")
+            try {
+                if (session == null && snap != null) {
+                    // 首张直接建立原图精修会话；若 Activity 曾退出，同批次旧图也一并恢复。
+                    restoreSnapshot(snap, false)
+                } else {
+                    if (photos.none { it.uri == uri }) {
+                        val thumb = withContext(Dispatchers.IO) {
+                            repo.decodeCapped(uri, EngineRepository.THUMB_MAX)
+                        }
+                        photos = photos + PhotoItem(uri, thumb)
+                    }
+                    if (session == null) {
+                        val plain = withContext(engineDispatcher) { repo.identitySession() }
+                        installSource(PreparedSource(plain, EditSource(identity = true)))
+                        resetEditHistory()
+                    }
+                    tetherId = snap?.tetherId ?: tetherId
+                    received = snap?.received ?: received
+                }
+                // 连拍排队提示（2026-10-14 二修文案）：传输是串行的（5~8s/张），
+                // 只报"收到 X"会让用户以为传完了——余量一起给
+                say("联机收到 ${file.name}" +
+                        if (df.pending > 0) "（还有 ${df.pending} 张待传）" else "")
+                DebugLog.i("tether| 照片入列 ${file.name}（共 ${photos.size} 张）")
+                if (df.autoOpen || !showEdit || activeIndex !in photos.indices)
+                    activeIndex = photos.indexOfFirst { it.uri == uri }.takeIf { it >= 0 } ?: activeIndex
+                if (snap == null) say("联机编辑记录暂时无法保存", MessageLevel.Warning)
+                if (df.autoOpen) {
+                    showTether = false
+                    showEdit = true
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                DebugLog.e("tether| 缩略图解码失败 ${file.name}（该项已跳过）", e)
+                say("收到的联机照片无法读取，未加入编辑列表", MessageLevel.Error)
             } finally {
                 operations.finish(token)
             }
@@ -1484,7 +1527,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     DisposableEffect(snapshotVersion) {
         onDispose { snapshotVersion.incrementAndGet() }
     }
-    LaunchedEffect(session, sessionSampleUri, sessionPresetJson, sessionPresetId,
+    LaunchedEffect(session, tetherId, received, sessionSampleUri, sessionPresetJson, sessionPresetId,
                    sessionSourceName, fitMethod, snapshotPhotoUris, activeIndex,
                    strength, protect, protectStrength, developEnabled, devValues,
                    filmValues, np3Recipe, np3RecipeBase, devCurve) {
@@ -1498,6 +1541,7 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
             presetJson = sessionPresetJson,
             method = s.methodId,
             identity = s.identityOnly,
+            tetherId = tetherId, received = received,
             photoUris = snapshotPhotoUris,
             activeIndex = activeIndex,
             strength = strength,
@@ -1572,6 +1616,8 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
     // （点一下直接回编辑页，不重建）；只剩快照时按快照内容显示，让用户知道
     // 自己要恢复的是什么（方法档 · 保护档 · 照片数）。null = 无可恢复的现场。
     val resumeDetail: String? = when {
+        session != null && tetherId != null -> "联机拍摄 · ${photos.size} 张照片"
+        session == null && resumeSnapshot?.tetherId != null -> "联机拍摄 · ${resumeSnapshot!!.photoUris.size} 张照片"
         session != null ->
             "${methodLabelOf(sessionMethodId)} · ${protect.label} · ${photos.size} 张照片"
         resumeSnapshot != null -> {
@@ -1764,13 +1810,18 @@ private fun AppRoot(openTetherFromUsb: Boolean, onUsbAttachConsumed: () -> Unit)
                 // 会话还在内存时不提供「放弃」——那会把现场变成够不着的孤儿状态
                 canDiscardResume = session == null,
                 onResume = { resumeLastSession() },
+                otherLabel = otherSnapshot?.let {
+                    if (it.tetherId == null) "继续之前的手动编辑" else "继续联机编辑"
+                },
+                onResumeOther = { resumeLastSession(other = true) },
                 onDiscardResume = {
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            SessionSnapshotStore.clear(context)
+                            SessionSnapshotStore.clear(context, resumeSnapshot?.tetherId != null)
                             TetherStore.reconcileSession(context, emptyList())
                         }
-                        resumeSnapshot = null
+                        resumeSnapshot = otherSnapshot
+                        otherSnapshot = null
                         DebugLog.i("用户放弃了上次会话快照")
                     }
                 },

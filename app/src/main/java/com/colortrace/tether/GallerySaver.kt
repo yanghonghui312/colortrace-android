@@ -65,6 +65,24 @@ object GallerySaver {
     fun hasCopy(context: Context, name: String, size: Long): Boolean =
         alreadySaved(context.contentResolver, name, size)
 
+    /** 回收前必须比较内容，换卡后可能出现同名、同大小的不同照片。 */
+    internal fun verifiedCopy(ctx: Context, file: File): Boolean = runCatching {
+        val resolver = ctx.contentResolver
+        val media = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val selection = "_display_name=? AND _size=?" +
+            if (Build.VERSION.SDK_INT >= 29) " AND is_pending=0" else ""
+        resolver.query(media, arrayOf(MediaStore.Images.Media._ID), selection,
+            arrayOf(file.name, file.length().toString()), null)?.use { rows ->
+            val expected by lazy { digest(file.inputStream()) }
+            while (rows.moveToNext()) {
+                val uri = android.content.ContentUris.withAppendedId(media, rows.getLong(0))
+                val stream = resolver.openInputStream(uri) ?: continue
+                if (digest(stream).contentEquals(expected)) return true
+            }
+        }
+        false
+    }.getOrDefault(false)
+
     private fun saveViaMediaStore(context: Context, src: File, name: String): Boolean {
         val resolver = context.contentResolver
         if (alreadySaved(resolver, name, src.length())) return true
@@ -125,7 +143,13 @@ object GallerySaver {
                 dest = File(dir, "$stem (${i++}).$ext")
             } while (dest.exists())
         }
-        src.copyTo(dest)
+        val tmp = File.createTempFile(".ct-", ".part", dir)
+        try {
+            tmp.outputStream().use { out -> src.inputStream().use { it.copyTo(out) } }
+            if (dest.exists() || !tmp.renameTo(dest)) return false
+        } finally {
+            tmp.delete()
+        }
         MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath),
             arrayOf(MIME), null)
         return true

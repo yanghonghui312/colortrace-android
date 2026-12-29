@@ -143,6 +143,7 @@ fun TetherScreen(
         ) {
             Spacer(Modifier.height(24.dp))
             message?.let { com.colortrace.poc.ui.MessageBar(it, actionLabel = "知道了", onAction = onDismissMessage) }
+            AutoExportControls()
             // 连接状态切换（2026-10-22）：此前 Idle/Connecting/Connected 之间是整块
             // 直切——点"连接"瞬间，指引卡和表单消失、转圈出现，中间没有任何交代。
             // 现在 300/200ms 淡入淡出，状态变化读起来是"过去了"。
@@ -583,7 +584,7 @@ private fun ConnectedBody(
         // 开关行（2026-10-21 收敛到 SettingRow）：标题 + 说明 + 开关同一套间距
         SettingRow(
             title = "拍完自动打开新照片",
-            subtitle = "关闭则只存到相册，稍后在照片栏手动选择",
+            subtitle = "关闭后留在当前页面，原片仍会加入照片栏",
             checked = autoOpen,
             onCheckedChange = onAutoOpen,
         )

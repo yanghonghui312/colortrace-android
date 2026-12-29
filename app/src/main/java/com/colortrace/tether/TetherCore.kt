@@ -207,6 +207,7 @@ class TetherSession(
     private val bridge: MtpBridge,
     private val dir: File,
     private val listener: Listener = object : Listener {},
+    private val jpegName: (String) -> String = { it },
 ) {
     interface Listener {
         fun onCardCount(count: Int) {}
@@ -266,7 +267,7 @@ class TetherSession(
                     throw IOException("相机返回了无效的照片文件名")
                 }
                 listener.onDownloadStart(name)
-                val dest = destination(name)
+                val dest = destination(if (GallerySaver.isJpeg(name)) jpegName(name) else name)
                 partial = File.createTempFile(".tether-", ".part", dir)
                 if (!bridge.download(p, partial) || partial.length() == 0L) {
                     throw IOException("下载未产出数据")

@@ -51,7 +51,7 @@ android {
     }
 
     sourceSets {
-        // ONNX 和 TFLite 模型（仓库根 .models/，三个 ONNX 随仓库分发，Face Mesh 单独准备）打包进 APK——
+        // ONNX 和 TFLite 模型（仓库根 .models/，三个 ONNX 和 Face Mesh 随仓库分发）打包进 APK——
         // P0/P1 对拍测试与 P2 主应用共用同一份资产；
         // 金标 JSON 在 src/androidTest/assets/goldens/
         getByName("androidTest") {

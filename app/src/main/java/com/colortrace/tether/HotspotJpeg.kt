@@ -14,9 +14,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 internal data class Z30Job(val handle: Int, val filename: String, val size: Long)
-private val originalName = Regex("Z30_(?:[a-f0-9]{64}|[a-f0-9-]{36})\\.jpg")
+private val originalName = Regex("""(?:Z30_(?:[a-f0-9]{64}|[a-f0-9-]{36})|[\p{L}\p{N}_-]{1,48}_原片)\.jpg""")
 
-private fun digest(input: InputStream): ByteArray = input.use {
+internal fun digest(input: InputStream): ByteArray = input.use {
     val hash = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(64 * 1024)
     while (true) {
@@ -29,22 +29,28 @@ private fun digest(input: InputStream): ByteArray = input.use {
 
 /** Read back the published bytes before acknowledging, including old UUID-named copies. */
 @Suppress("DEPRECATION")
-internal fun publishHotspotJpeg(context: Context, file: File, verifiedCopy: (String) -> Unit = {}): Boolean {
+internal fun publishHotspotJpeg(context: Context, file: File, camera: String? = null, verifiedCopy: (String) -> Unit = {}): Boolean {
     val expected = digest(file.inputStream())
-    val name = "Z30_" + expected.joinToString("") { "%02x".format(it) } + ".jpg"
+    val name = camera?.let { CaptureNames.next(context, it, AutoExport.recipe.value?.name) }
+        ?: "Z30_" + expected.joinToString("") { "%02x".format(it) } + ".jpg"
     var actualName = name
     fun verified(): Boolean {
         if (Build.VERSION.SDK_INT < 29) {
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            val dest = File(File(dir, "Colortrace"), name)
-            return dest.isFile && dest.length() == file.length() &&
-                expected.contentEquals(digest(dest.inputStream()))
+            for (dest in File(dir, "Colortrace").listFiles().orEmpty()) {
+                if (originalName.matches(dest.name) && dest.isFile && dest.length() == file.length() &&
+                    expected.contentEquals(digest(dest.inputStream()))) {
+                    actualName = dest.name
+                    return true
+                }
+            }
+            return false
         }
         val resolver = context.contentResolver
         val uri = Media.EXTERNAL_CONTENT_URI
-        val selection = "${Media.SIZE}=? AND ${Media.IS_PENDING}=0 AND ${Media.DISPLAY_NAME} LIKE ?"
+        val selection = "${Media.SIZE}=? AND ${Media.IS_PENDING}=0"
         resolver.query(uri, arrayOf(Media._ID, Media.DISPLAY_NAME, Media.RELATIVE_PATH),
-            selection, arrayOf(file.length().toString(), "Z30%.jpg"), null)?.use { rows ->
+            selection, arrayOf(file.length().toString()), null)?.use { rows ->
             while (rows.moveToNext()) {
                 if (!originalName.matches(rows.getString(1)) ||
                     !rows.getString(2).equals("Pictures/Colortrace/", true)) continue

@@ -34,6 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -56,6 +57,46 @@ import java.util.concurrent.atomic.AtomicBoolean
 class TetherService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val exports by lazy { AutoExport.queue(this) }
+
+    private fun finishWhenIdle() {
+        if (exports.busy) {
+            try {
+                getSystemService(NotificationManager::class.java)
+                    .notify(NOTIF_ID, buildNotification("相机已断开，正在完成自动出片"))
+            } catch (_: SecurityException) {
+                DebugLog.i("tether| 无通知权限，继续完成出片")
+            }
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private val tetherId = java.util.UUID.randomUUID().toString()
+    private val records = kotlinx.coroutines.sync.Mutex()
+
+    private suspend fun publishPhoto(file: File, pending: Int, token: Long) {
+        val open = TetherBus.autoOpen.value
+        records.withLock {
+            if (!isCurrent(token)) return
+            val snapshot = try {
+                withContext(Dispatchers.IO) {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                        this@TetherService, "com.colortrace.poc.fileprovider", file)
+                    com.colortrace.poc.SessionSnapshotStore.received(this@TetherService, tetherId,
+                        uri.toString(), open)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                DebugLog.e("联机编辑记录写入失败")
+                null
+            }
+            if (isCurrent(token)) TetherBus.downloads.emit(TetherBus.Downloaded(file, pending, open, snapshot))
+        }
+    }
+
     private var bridge: MtpBridge? = null
     private var session: TetherSession? = null
     private val stopping = AtomicBoolean(false)
@@ -127,6 +168,9 @@ class TetherService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        if (!exports.busy) AutoExport.progress.value = AutoProgress()
+        exports.onIdle = { if (stopping.get()) finishWhenIdle() }
+        exports.recover()
         ensureChannel(this)
         val filter = IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
@@ -178,6 +222,8 @@ class TetherService : Service() {
         val token = epoch
         val label = "Nikon Z30 · 手机热点"
         val published = mutableSetOf<String>()
+        var receiveStart: Long? = null
+        var cameraName: String? = null
         fun notifyStatus(text: String) {
             if (!isCurrent(token)) return
             try {
@@ -216,6 +262,8 @@ class TetherService : Service() {
                         }
                     },
                     downloading = { name ->
+                        receiveStart = SystemClock.elapsedRealtime()
+                        cameraName = name
                         scope.launch {
                             if (isCurrent(token)) {
                                 TetherBus.state.value = TetherBus.State.Downloading(label, name, -1, published.size)
@@ -226,7 +274,7 @@ class TetherService : Service() {
                     publish = { ctx, source ->
                         currentCoroutineContext().ensureActive()
                         var original: File? = null
-                        val saved = publishHotspotJpeg(ctx, source) { name ->
+                        val saved = publishHotspotJpeg(ctx, source, cameraName) { name ->
                             original = keepHotspotOriginal(TetherStore.dir(ctx), source, name)
                         }
                         withContext(Dispatchers.Main.immediate) {
@@ -234,7 +282,9 @@ class TetherService : Service() {
                             if (saved) {
                                 val file = checkNotNull(original)
                                 if (published.add(file.name)) {
-                                    TetherBus.downloads.emit(TetherBus.Downloaded(file, 0))
+                                    exports.receive(file, receiveStart, cameraName)
+                                    if (!isCurrent(token)) throw CancellationException()
+                                    publishPhoto(file, 0, token)
                                     DebugLog.i("tether| 手机热点入列 count=${published.size}")
                                 }
                                 listening()
@@ -286,6 +336,7 @@ class TetherService : Service() {
     }
 
     override fun onDestroy() {
+        exports.onIdle = {}
         shutdown(stopService = false)
         scope.cancel()
         super.onDestroy()
@@ -382,7 +433,9 @@ class TetherService : Service() {
         if (!isCurrent(token)) return
         TetherBus.profile.value = b.profile
         val dir = File(filesDir, "tether").apply { mkdirs() }
-        val s = TetherSession(b, dir, listener = SessionListener(b.displayName, token))
+        val s = TetherSession(b, dir, listener = SessionListener(b.displayName, token)) { name ->
+            CaptureNames.next(this, name, AutoExport.recipe.value?.name)
+        }
         session = s
         TetherBus.state.value = TetherBus.State.Connected(b.displayName, 0, 0)
         runWatchLoop(s, b, token)
@@ -503,20 +556,28 @@ class TetherService : Service() {
     private inner class SessionListener(private val deviceName: String, private val token: Long) :
         TetherSession.Listener {
         override fun onCardCount(count: Int) { scope.launch { update(count, null) } }
+        private var downloadStart: Long? = null
         override fun onDownloadStart(name: String) {
+            downloadStart = SystemClock.elapsedRealtime()
             scope.launch { update(session?.cardCount ?: 0, name) }
         }
         override fun onDownloaded(file: File, pending: Int) {
+            val started = downloadStart
             // IO 回调先回到生命周期所在的主线程，再检查代次和发布；避免
             // 检查与发布之间被取消/换通道插入，导致停止后旧图仍自动打开。
             scope.launch {
                 if (!isCurrent(token)) return@launch
                 val n = session?.downloaded ?: 0
                 update(session?.cardCount ?: 0, null)
-                TetherBus.downloads.tryEmit(TetherBus.Downloaded(file, pending))
+                val handled = exports.receive(file, started, file.name) {
+                    GallerySaver.saveJpeg(this@TetherService, file) &&
+                        GallerySaver.verifiedCopy(this@TetherService, file)
+                }
+                if (!isCurrent(token)) return@launch
+                publishPhoto(file, pending, token)
                 // 原图再往系统相册存一份（2026-10-21 用户点单）。放 IO 线程、失败不影响
                 // 联机：存相册是附加动作，不能因为权限/空间问题打断下载循环。
-                scope.launch(Dispatchers.IO) {
+                if (!handled) scope.launch(Dispatchers.IO) {
                     if (GallerySaver.saveJpeg(this@TetherService, file)) {
                         DebugLog.i("gallery| 已存相册 ${file.name}")
                     } else if (GallerySaver.isJpeg(file.name)) {
@@ -541,7 +602,7 @@ class TetherService : Service() {
 
     private fun shutdown(stopService: Boolean) {
         if (!stopping.compareAndSet(false, true)) {
-            if (stopService) stopSelf()
+            if (stopService) finishWhenIdle()
             return
         }
         epoch++
@@ -553,10 +614,8 @@ class TetherService : Service() {
         usbDeviceName = null
         TetherBus.profile.value = CameraProfiles.UNKNOWN
         TetherBus.state.value = TetherBus.State.Idle
-        if (stopService) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
+        AutoExport.recipe.value = null
+        if (stopService) finishWhenIdle()
     }
 
     // ---- 通知 ----

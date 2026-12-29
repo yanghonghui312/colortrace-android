@@ -5,7 +5,7 @@
 **把一张参考图的色调、影调，追到你的照片上。**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1-blue)](https://github.com/yanghonghui312/colortrace-android/releases/tag/v1.1)
+[![Version](https://img.shields.io/badge/version-1.2-blue)](https://github.com/yanghonghui312/colortrace-android/releases/tag/v1.2)
 ![Platform](https://img.shields.io/badge/platform-Android-3DDC84?logo=android&logoColor=white)
 ![minSdk](https://img.shields.io/badge/minSdk-26-8BC34A)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)
@@ -20,20 +20,19 @@ Kotlin / C++ 实现，全部追色与图像推理在手机本机完成，**离�
   <img src="screenshots/demo.gif" width="640" alt="对比画布：原图（左）→ 追色后（右），右上角为参考图">
 </p>
 
-## main 分支（v1.2 源码，APK 待发布）
+## v1.2
 
 - **NP3 色彩引擎**：改进颜色分级标定、迁移和分块导出；完善输入校验，云创与普通精修共用混色/分级。
 - **胶片颗粒 V2**：经典兼容路径及四种新风格（彩负、人像、黑白、高感），每种六档，支持微调、按成片尺寸预览和 100% 局部查看；旧配方保留原参数。
 - **人像精修**：YuNet 人脸框与五点、Face Mesh 468 点轮廓及五官保护、分离面部与身体皮肤；纹理保留磨皮默认关闭，支持单张与批量导出，面部缺网格时有保守回退。
 - **性能**：并行/分条处理 NP3、分区追色与精修，局部磨皮复用工作线程，并行重建人像蒙版，减少全尺寸导出峰值内存。
-
-以上为开发阶段已同步的源码，`main` 版本号 1.2（5）；已发布下载仍为 v1.1。开发记录包含针对指定手机、样图、模拟器的阶段性回归，尚未在此独立发布快照运行整套回归；低内存设备、长期原尺寸批处理及极端人像姿态仍待验证。联机自动套预设并后台保存成片为后续开发内容，未在本次更新加入。
-
-## v1.1
+- **联机自动出片** 连接相机前选定追色或云创预设，拍摄后保留原片，另存原始尺寸或短边 1920 的成品。默认关闭，收图优先，支持中断恢复和失败重试。
+- **继续编辑** 联机照片和手动修图分开记录。重开后可回到选中的联机原片，原来的手动编辑也可继续。
+- **相册命名** 同一张照片的原片和成品共用相机编号，例如 `DSC_0123_原片.jpg` 与 `DSC_0123_暖阳.jpg`。同名时加序号，已有照片保持原名。
 
 尼康 Z30 使用原厂固件即可加入手机热点。完成首次配对后，打开机身「自动发送」，拍摄的 JPEG 会自动进入调色页。切到其他应用后可继续收图。请参阅 [配对与后台设置](docs/z30-phone-hotspot.md)。
 
-**下载**：[v1.1 Release](https://github.com/yanghonghui312/colortrace-android/releases/tag/v1.1)。分发 APK 面向 **64 位 ARM 手机（arm64-v8a），Android 8.0+**。源码也可构建 x86_64 模拟器版本。
+**下载**：[v1.2 Release](https://github.com/yanghonghui312/colortrace-android/releases/tag/v1.2)。分发 APK 面向 **64 位 ARM 手机（arm64-v8a），Android 8.0+**。源码也可构建 x86_64 模拟器版本。
 
 由同签名的旧版本升级时直接覆盖安装，保留应用数据和预设库；先备份重要预设，安装失败时保留原应用。分发包沿用此前的 debug 签名，自行编译产生的 debug 签名通常不同。
 
@@ -62,7 +61,7 @@ Kotlin / C++ 实现，全部追色与图像推理在手机本机完成，**离�
 
 **v1.0 发布包**的实际验证机身为尼康 Z30（USB / 相机热点）；反向联机不在该发布包的已验证范围。其他机型仍需分别验证。
 
-**v1.1 更新**：修复帮助页闪退；完善 USB 设备识别、连接生命周期及照片保存；增加 Z30 原厂固件连接手机热点的联机收图入口、配对、发现、有限断线恢复及 JPEG 校验和回执。开发阶段在 Z30 与 vivo 测试机上验证了停留桌面时连续收图；长时间锁屏、跨网段自动恢复、其他机型仍未验收。详见 [Z30 手机热点联机指南](docs/z30-phone-hotspot.md)。
+Z30 原厂固件的配对、后台设置、自动出片与限制详见 [Z30 手机热点联机指南](docs/z30-phone-hotspot.md)。
 
 ## 使用
 
@@ -89,11 +88,7 @@ Kotlin / C++ 实现，全部追色与图像推理在手机本机完成，**离�
 
 ### 构建
 
-三个 ONNX 模型（约 23MB）随仓库分发在 `.models/`。对于 main 分支，要获得完整五官保护，请另外从 [MediaPipe 官方权重地址](https://storage.googleapis.com/mediapipe-assets/face_landmark.tflite) 准备 `face_landmark.tflite` 至 `.models/`，并核对 SHA-256：
-
-`1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814`
-
-该模型权重目前未随仓库分发。缺失时人像模块使用保守回退，完整 Face Mesh 回归需先补齐模型。
+三个 ONNX 模型与 Face Mesh 权重均随源码放在 `.models/`，构建时无需另行下载模型。来源和校验值见[第三方说明](THIRD_PARTY_NOTICES.md)。
 
 ```bash
 git clone https://github.com/yanghonghui312/colortrace-android.git
@@ -134,7 +129,7 @@ adb -s emulator-5554 shell am instrument -w com.colortrace.poc.test/androidx.tes
 | `encoder_cnn128.onnx` | 6.8MB | 本项目自训（1.71M 参数；训练数据含 DIV2K） | 非商用研究/自用定位，见下方说明 |
 | `selfie_multiclass.onnx` | 16.5MB | [MediaPipe selfie_multiclass 的 ONNX 转换](https://huggingface.co/senty-au/selfie_multiclass_256x256-ONNX) | Apache-2.0 |
 | `yunet.onnx` | 230KB | [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) | MIT |
-| `face_landmark.tflite` | 1.24MB | [MediaPipe Face Mesh](https://storage.googleapis.com/mediapipe-assets/face_landmark.tflite) | 独立准备；见第三方说明 |
+| `face_landmark.tflite` | 1.24MB | [MediaPipe Face Mesh](https://storage.googleapis.com/mediapipe-assets/face_landmark.tflite) | Apache-2.0，见第三方说明 |
 
 ## 目录结构
 
@@ -149,14 +144,14 @@ adb -s emulator-5554 shell am instrument -w com.colortrace.poc.test/androidx.tes
 │   │   └── poc/ui/             # Compose UI（M3 令牌化主题）
 │   └── res/
 ├── app/src/androidTest/        # 插桩测试 + 金标资产（goldens/）
-├── .models/                    # 三个 ONNX 模型（随仓库分发，≈23MB）
+├── .models/                    # 三个 ONNX 模型及 Face Mesh 权重
 └── icon/                       # 纯矢量自适应图标（SVG 设计源 + VectorDrawable）
 ```
 
 ## 许可
 
 本项目自有代码以 **Apache-2.0** 发布（见 [LICENSE](LICENSE)）。NP3 编解码移植、二进制模板和上游测试样本保留 **MIT** 许可；完整文本随源码和 APK 分发，见 [第三方说明](THIRD_PARTY_NOTICES.md)。随包分发的第三方模型与依赖：
-selfie_multiclass（Apache-2.0）· YuNet（MIT）· OpenCV（Apache-2.0）·
+selfie_multiclass（Apache-2.0）· Face Mesh（Apache-2.0）· YuNet（MIT）· OpenCV（Apache-2.0）·
 Kotlin/Compose（Apache-2.0）。
 
 自训编码器训练数据含 DIV2K，模型权重按非商用研究/自用定位分发；代码的 Apache-2.0 许可不代表模型用途限制被取消。

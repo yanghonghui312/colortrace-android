@@ -52,14 +52,13 @@ object TetherBus {
     val profile = MutableStateFlow(CameraProfiles.UNKNOWN)
 
     /** 一张落地照片 + 连拍排队余量（[pending] > 0 = 还有待传，UI 提示用）。 */
-    data class Downloaded(val file: File, val pending: Int)
+    data class Downloaded(
+        val file: File, val pending: Int, val autoOpen: Boolean,
+        val snapshot: com.colortrace.poc.SessionSnapshotStore.Snapshot?,
+    )
 
-    /**
-     * 新落地照片流（Activity 订阅：转 FileProvider uri 入照片列表）。
-     * replay=8：Activity 销毁重建后照片列表（remember 态）清空，重订阅时把
-     * 最近下载的补回列表（Activity 侧按 uri 去重，不会重复入列）。
-     */
-    val downloads = MutableSharedFlow<Downloaded>(replay = 8, extraBufferCapacity = 16)
+    // 冷启动从磁盘恢复。重放旧事件会覆盖用户手动选中的照片，甚至重新打开已删除的照片。
+    val downloads = MutableSharedFlow<Downloaded>(extraBufferCapacity = 16)
 
     const val GALLERY_FAILURE_MESSAGE = "联机原图未能保存到相册，请检查存储空间或存储权限。"
 

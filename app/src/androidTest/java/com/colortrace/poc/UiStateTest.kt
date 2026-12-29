@@ -48,7 +48,7 @@ class UiStateTest {
         BatchBus.state.value = null
         previousGalleryFailure = TetherBus.gallerySaveFailure.value
         TetherBus.gallerySaveFailure.value = null
-        for (name in listOf("session_snapshot.json", "batch_resume.json")) {
+        for (name in listOf("session_snapshot.json", "tether_snapshot.json", "batch_resume.json")) {
             val f = File(ctx.filesDir, name)
             backups[name] = f.takeIf { it.exists() }?.readBytes()
             f.delete()
@@ -361,6 +361,67 @@ class UiStateTest {
         BatchResumeStore.save(ctx, next)
         click("不再继续")
         assertEquals(next.jobId, BatchResumeStore.load(ctx)!!.jobId)
+    }
+
+    @Test fun tetherResumeWinsAndKeepsManualEdits() {
+        val old = Np3Recipe("Previous", contrast = 33)
+        cloudSnapshot(old)
+        val dir = com.colortrace.tether.TetherStore.dir(ctx).apply { mkdirs() }
+        val files = (1..10).map { photo.copyTo(File(dir, "${token}_${it}_原片.jpg")) }
+        try {
+            val uris = files.map {
+                androidx.core.content.FileProvider.getUriForFile(ctx, "com.colortrace.poc.fileprovider", it).toString()
+            }
+            val first = SessionSnapshotStore.received(ctx, token, uris.first(), true)
+            uris.drop(1).forEach { SessionSnapshotStore.received(ctx, token, it, true) }
+            assertFalse(SessionSnapshotStore.saveIfCurrent(ctx, first) { true })
+            val current = SessionSnapshotStore.latest(ctx)!!
+            assertEquals(uris, current.photoUris)
+            assertEquals(9, current.activeIndex)
+            assertTrue(current.identity)
+            assertEquals(old, recipe())
+            launch()
+            await("tether summary") { tree().contains("联机拍摄 · 10 张照片") }
+            click("继续上次编辑")
+            await("restored original") { tree().contains("仅精修与胶片效果") || tree().contains("原图") }
+            click("返回", true)
+            click("继续之前的手动编辑")
+            await("restored previous") { tree().contains("Previous") }
+            assertEquals(old, recipe())
+        } finally {
+            files.forEach { it.delete() }
+        }
+    }
+
+    @Test fun autoExportCanBeArmedAndDisarmedBeforeConnecting() {
+        val prefs = ctx.getSharedPreferences("auto_export", android.content.Context.MODE_PRIVATE)
+        val previous = prefs.getString("preset", null)
+        val side = prefs.getInt("side", 0)
+        val auto = com.colortrace.tether.AutoExport
+        val entry = PresetStore.save(ctx, token,
+            mapOf("np3" to Np3Codec.toJson(Np3Recipe("Auto"))), null)
+        created.add(entry.id)
+        fun toggle() {
+            val button = node { it.isCheckable && it.isClickable }
+            assertTrue("toggle auto export", button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+        }
+        try {
+            launch()
+            click("联机拍摄")
+            await("switch") { node { it.text?.toString() == "自动套用预设并保存" } != null }
+            assertNull(auto.recipe.value)
+            toggle()
+            click("$token · 云创")
+            click("短边 1920")
+            click("开启")
+            await("armed") { auto.recipe.value?.name == token }
+            assertEquals(ExportSize.SOCIAL, auto.recipe.value?.size)
+            toggle()
+            await("disabled") { auto.recipe.value == null }
+        } finally {
+            auto.recipe.value = null
+            prefs.edit().putString("preset", previous).putInt("side", side).apply()
+        }
     }
 
     @Test fun phoneHotspotIsSeparateFromBothExistingModes() {

@@ -65,6 +65,8 @@ fun WelcomeScreen(
     onPickSample: () -> Unit,
     onOpenLibrary: () -> Unit,
     onOpenTether: () -> Unit,
+    otherLabel: String? = null,
+    onResumeOther: () -> Unit = {},
 ) {
     val shown = remember { MutableTransitionState(false).apply { targetState = true } }
     Column(
@@ -194,6 +196,10 @@ fun WelcomeScreen(
                 }
             }
             Spacer(Modifier.height(10.dp))
+        }
+
+        if (otherLabel != null && resumeDetail != null) {
+            TextButton(onClick = onResumeOther, enabled = !busy) { Text(otherLabel) }
         }
 
         Button(

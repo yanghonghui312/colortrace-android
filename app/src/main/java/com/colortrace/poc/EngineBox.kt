@@ -17,6 +17,9 @@ import kotlinx.coroutines.launch
  * 模型加载一次、批量与预览天然共存。
  */
 object EngineBox {
+    // IO 解码也占用大图内存，仅限制引擎线程数无法防止多个全尺寸位图并存。
+    internal val exportLock = kotlinx.coroutines.sync.Mutex()
+
     /** 引擎非线程安全：所有引擎调用走这条单车道调度器。 */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val engineDispatcher: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1)

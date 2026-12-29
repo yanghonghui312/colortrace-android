@@ -82,6 +82,7 @@ suspend fun runBatchCore(
     // 预取槽：Deferred<Bitmap>（成功）或 Result.failure（decode 失败→现场重试）
     var prefetch: Deferred<Result<Bitmap>>? = null
     var prefetchIdx = -1
+    EngineBox.exportLock.lock()
     try {
         for ((pos, idx) in indices.withIndex()) {
             val uri = Uri.parse(job.uris[idx])
@@ -181,6 +182,7 @@ suspend fun runBatchCore(
         }
     } finally {
         prefetch?.cancel()      // 中途取消/异常时丢弃未消费的预取
+        EngineBox.exportLock.unlock()
     }
     // 汇总文案**不带尺寸档**：状态行是一行，加"（预压缩 · 短边 1920）"会被截成
     // "（预压缩 · 短边 1…"（真机实测）——尺寸已写进日志，且用户刚在菜单里选过。

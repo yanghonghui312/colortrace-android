@@ -14,14 +14,29 @@ import java.io.File
  * 一张 8MB，拍一轮就上百 MB。这些文件不能随手删：照片条、拍完自动打开、会话快照
  * 恢复都要按文件路径读。
  *
- * 所以回收只有一条安全判据：**相册里已有同名同大小的副本**（[GallerySaver.hasCopy]）。
+ * 回收前确认相册里有同名、同大小且内容一致的副本（[GallerySaver.verifiedCopy]）。
  * 满足这一条，删私有副本不会丢任何东西；不满足的一律保留，宁可不回收。
- * 另外当前会话正在用的文件（[keepNames]）不删——删了预览与导出会失败。
+ * 另外自动出片占用和当前会话正在用的文件（[keepNames]）不删——删了预览与导出会失败。
  *
  * 自动回收只在**建立连接时**跑，且只清 24 小时前的（刚拍的可能还在编辑）；
  * 手动清理走「帮助 → 关于 → 存储」，不受时间限制但仍受 keep 与相册副本约束。
  */
 object TetherStore {
+    private val pins = mutableMapOf<File, Int>()
+
+    @Synchronized internal fun retain(file: File) {
+        pins[file] = (pins[file] ?: 0) + 1
+    }
+
+    @Synchronized internal fun release(file: File) {
+        val count = pins.getValue(file)
+        if (count == 1) pins.remove(file) else pins[file] = count - 1
+    }
+
+    // 相册查询和摘要计算不持锁，删除前再次核对在途任务。
+    @Synchronized private fun deleteUnused(file: File) =
+        file !in pins && runCatching { file.delete() }.getOrDefault(false)
+
 
     /** 会话回收的宽限期：刚下载、还没进快照的文件不碰。 */
     const val SESSION_GRACE_MS = 30 * 60 * 1000L
@@ -52,7 +67,8 @@ object TetherStore {
     /** 当前会话（快照）引用的文件名——这些不能删。 */
     fun keepNames(ctx: Context): Set<String> =
         runCatching {
-            namesOf(SessionSnapshotStore.load(ctx)?.photoUris.orEmpty())
+            namesOf(SessionSnapshotStore.load(ctx)?.photoUris.orEmpty() +
+                SessionSnapshotStore.load(ctx, true)?.photoUris.orEmpty())
         }.getOrDefault(emptySet())
 
     /**
@@ -60,12 +76,13 @@ object TetherStore {
      * 删不掉（被占用/权限）就跳过，不抛。
      */
     fun reclaim(ctx: Context, keep: Set<String> = keepNames(ctx), minAgeMs: Long = 0L): Long {
+        val retained = retainedNames(ctx, keep) ?: return 0L
         val now = System.currentTimeMillis()
         var freed = 0L
         for (f in listFiles(ctx)) {
-            if (!reclaimable(ctx, f, keep, now, minAgeMs)) continue
+            if (!reclaimable(ctx, f, retained, now, minAgeMs)) continue
             val len = f.length()
-            if (runCatching { f.delete() }.getOrDefault(false)) freed += len
+            if (deleteUnused(f)) freed += len
         }
         if (freed > 0) {
             DebugLog.i("store| 回收私有原图 ${freed / (1024 * 1024)}MB" +
@@ -118,17 +135,18 @@ object TetherStore {
         ctx: Context,
         keep: Set<String> = keepNames(ctx),
     ): Archived {
+        val retained = retainedNames(ctx, keep) ?: return Archived(0, 0, 1)
         var archived = 0
         var freed = 0L
         var failed = 0
         for (f in listFiles(ctx)) {
-            if (f.name in keep) continue
+            if (f.name in retained || synchronized(this) { f in pins }) continue
             val len = f.length()
-            if (!GallerySaver.hasCopy(ctx, f.name, len)) {
-                if (!GallerySaver.saveJpeg(ctx, f)) { failed++; continue }   // 存不进相册 → 不删
+            if (!GallerySaver.verifiedCopy(ctx, f)) {
+                if (!GallerySaver.saveJpeg(ctx, f) || !GallerySaver.verifiedCopy(ctx, f)) { failed++; continue }   // 存不进相册 → 不删
                 archived++
             }
-            if (runCatching { f.delete() }.getOrDefault(false)) freed += len else failed++
+            if (deleteUnused(f)) freed += len else failed++
         }
         if (freed > 0 || archived > 0) {
             DebugLog.i("store| 归档 $archived 张进相册，释放 ${freed / (1024 * 1024)}MB")
@@ -138,8 +156,11 @@ object TetherStore {
 
     data class Archived(val archived: Int, val freed: Long, val failed: Int = 0)
 
+    private fun retainedNames(ctx: Context, keep: Set<String>): Set<String>? =
+        runCatching { keep + keepNames(ctx) + AutoExport.journal(ctx).protectedNames() }.getOrNull()
+
     private fun listFiles(ctx: Context): List<File> =
-        dir(ctx).listFiles()?.filter { it.isFile } ?: emptyList()
+        dir(ctx).listFiles()?.filter { it.isFile && !it.name.endsWith(".part") } ?: emptyList()
 
     private fun reclaimable(
         ctx: Context,
@@ -148,8 +169,8 @@ object TetherStore {
         now: Long,
         minAgeMs: Long,
     ): Boolean {
-        if (f.name in keep) return false
+        if (f.name in keep || synchronized(this) { f in pins }) return false
         if (minAgeMs > 0 && now - f.lastModified() < minAgeMs) return false
-        return GallerySaver.hasCopy(ctx, f.name, f.length())
+        return GallerySaver.verifiedCopy(ctx, f)
     }
 }

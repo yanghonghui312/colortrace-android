@@ -62,19 +62,27 @@ object SessionSnapshotStore {
         val devCurvePts: List<List<Int>>? = null,
         /** 无追色/云创风格，但保留精修与胶片的原图会话。旧快照缺省 false。 */
         val identity: Boolean = false,
+        /** 联机服务批次与收图序号。普通编辑不占用联机记录。 */
+        val tetherId: String? = null,
+        val received: Long = 0,
+
     ) {
         /** 来源三选一必须在——否则无从重建会话，视为无效快照。 */
         val usable: Boolean
             get() = identity || sampleUri != null || presetJson != null || np3Json != null
     }
 
-    private fun file(ctx: Context) = File(ctx.filesDir, "session_snapshot.json")
-    private fun tmpFile(ctx: Context) = File(ctx.filesDir, "session_snapshot.json.tmp")
+    private fun file(ctx: Context, tether: Boolean) =
+        File(ctx.filesDir, if (tether) "tether_snapshot.json" else "session_snapshot.json")
+    private fun tmpFile(ctx: Context, tether: Boolean) = File(file(ctx, tether).path + ".tmp")
 
     /** 原子写：先写 .tmp 再 rename 覆盖——崩溃最多丢新状态，不会留半截 JSON。 */
     @Synchronized
     fun save(ctx: Context, snap: Snapshot) {
+        val tether = snap.tetherId != null
         val o = JSONObject()
+        o.put("tetherId", snap.tetherId)
+        o.put("received", snap.received)
         o.put("version", VERSION)
         o.put("sampleUri", snap.sampleUri ?: JSONObject.NULL)
         o.put("presetId", snap.presetId ?: JSONObject.NULL)
@@ -99,11 +107,11 @@ object SessionSnapshotStore {
         if (snap.devCurvePts != null) {
             o.put("devCurvePts", JSONArray(snap.devCurvePts.map { JSONArray(it) }))
         }
-        val tmp = tmpFile(ctx)
+        val tmp = tmpFile(ctx, tether)
         tmp.writeText(o.toString())
-        if (!tmp.renameTo(file(ctx))) {
-            file(ctx).delete()
-            check(tmp.renameTo(file(ctx))) { "session_snapshot.json 写入失败" }
+        if (!tmp.renameTo(file(ctx, tether))) {
+            file(ctx, tether).delete()
+            check(tmp.renameTo(file(ctx, tether))) { "session_snapshot.json 写入失败" }
         }
     }
 
@@ -113,8 +121,8 @@ object SessionSnapshotStore {
      * 字段一律按 `opt*` 读：旧快照缺字段时取保守默认值，不因新增字段而整段作废。
      */
     @Synchronized
-    fun load(ctx: Context): Snapshot? {
-        val f = file(ctx)
+    fun load(ctx: Context, tether: Boolean = false): Snapshot? {
+        val f = file(ctx, tether)
         if (!f.exists()) return null
         val snap = runCatching {
             val o = JSONObject(f.readText())
@@ -137,6 +145,8 @@ object SessionSnapshotStore {
                 presetName = if (o.isNull("presetName")) null else o.optString("presetName"),
                 presetJson = if (o.isNull("presetJson")) null else o.optString("presetJson"),
                 method = method,
+                tetherId = if (tether) o.getString("tetherId") else null,
+                received = o.optLong("received"),
                 identity = o.optBoolean("identity", false),
                 photoUris = uris,
                 activeIndex = o.optInt("activeIndex", -1),
@@ -161,23 +171,48 @@ object SessionSnapshotStore {
         }.getOrNull()
         if (snap != null && !snap.usable) {
             DebugLog.i("会话快照无来源（无从重建）——已清除")
-            clear(ctx)
+            clear(ctx, tether)
             return null
         }
-        if (snap == null) clear(ctx)
+        if (snap == null) clear(ctx, tether)
         return snap
     }
 
     @Synchronized
-    fun clear(ctx: Context) {
-        file(ctx).delete()
-        tmpFile(ctx).delete()
+    fun clear(ctx: Context, tether: Boolean = false) {
+        file(ctx, tether).delete()
+        tmpFile(ctx, tether).delete()
+    }
+
+    @Synchronized
+    fun latest(ctx: Context): Snapshot? {
+        val tether = file(ctx, true).lastModified() >= file(ctx, false).lastModified()
+        return load(ctx, tether) ?: load(ctx, !tether)
+    }
+
+    /** 服务先记住原片，Activity 已关闭或尚未解码缩略图时仍然可恢复。 */
+    @Synchronized
+    fun received(ctx: Context, id: String, uri: String, autoOpen: Boolean): Snapshot {
+        val previous = load(ctx, true)?.takeIf { it.tetherId == id }
+        val base = previous ?: Snapshot(null, null, null, null, "identity", emptyList(), -1,
+            EditorDefaults.strength("identity"), ProtectMode.OFF.name,
+            EditorDefaults.PROTECT_STRENGTH, false, emptyMap(), identity = true, tetherId = id)
+        val photos = if (uri in base.photoUris) base.photoUris else base.photoUris + uri
+        val selected = if (autoOpen || base.activeIndex !in photos.indices || base.identity)
+            photos.indexOf(uri) else base.activeIndex
+        return base.copy(photoUris = photos, activeIndex = selected, received = base.received + 1)
+            .also { save(ctx, it) }
     }
 
     /** 等待磁盘锁期间已经过时的 UI 请求不覆盖较新的现场。 */
     @Synchronized
     fun saveIfCurrent(ctx: Context, snap: Snapshot, current: () -> Boolean): Boolean {
         if (!current()) return false
+        if (snap.tetherId != null) {
+            val latest = load(ctx, true)
+            if (latest != null && (latest.tetherId != snap.tetherId || latest.received > snap.received))
+                return false
+        }
         save(ctx, snap)
         return true
     }
